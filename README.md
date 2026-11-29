@@ -6,6 +6,18 @@ GPU through OpenCL to solve Equihash (200,9), obtains work from Catecash Zebra's
 with `submitblock`. Pool mode is an experimental client for a compatible pool
 service. The miner lives outside the Zebra repository.
 
+Solo mining can optionally report verified work to the network monitor. In the
+Mac app, enable **Share verified work with network monitor** and enter the
+collector's HTTPS origin; the CLI equivalent is `--participation-url URL`.
+The miner keeps a random pseudonymous worker ID in a private local file and
+submits low-difficulty Equihash samples. It still checks the original network
+target and submits real blocks to its own node with the same payout template.
+The opt-in protocol sends no RPC cookie, wallet key, or payout address. If the
+collector is unreachable, solo block mining continues. The reported worker
+count is a count of active participating installations, never all miners or
+people. The collector implementation is `participation_service.py`; the local
+monitor UI is in `../../network-stats/`.
+
 Apple still supports GPU OpenCL on Apple Silicon, although [the API is
 deprecated](https://developer.apple.com/documentation/Apple-Silicon/porting-your-macos-apps-to-apple-silicon).
 This backend uses Marc Bevand's [SILENTARMY](https://github.com/mbevand/silentarmy)

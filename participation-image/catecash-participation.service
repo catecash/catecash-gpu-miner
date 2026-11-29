@@ -1,0 +1,14 @@
+[Unit]
+Description=Catecash opt-in mining work collector
+After=network-online.target catecash-mainnet-candidate.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/podman run --rm --replace --pull=never --name catecash-participation --network host --read-only --cap-drop=all --security-opt=no-new-privileges --user 999:988 --volume /var/lib/catecash-mainnet-candidate/.cache/zebra:/run/secrets/rpc:ro localhost/catecash-participation:local
+ExecStop=/usr/bin/podman stop -t 10 catecash-participation
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

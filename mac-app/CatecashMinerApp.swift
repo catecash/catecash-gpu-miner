@@ -200,6 +200,8 @@ struct ContentView: View {
     @AppStorage("workerName") private var workerName = "mac"
     @AppStorage("poolPlan") private var poolPlan = "proportional"
     @AppStorage("operatorPoolAddress") private var operatorPoolAddress = ""
+    @AppStorage("participationEnabled") private var participationEnabled = false
+    @AppStorage("participationURL") private var participationURL = ""
     @State private var operatorWIF = ""
     @State private var walletMessage = ""
 
@@ -215,7 +217,8 @@ struct ContentView: View {
     private var canStart: Bool {
         !runner.isBusy && (miningMode == "pool"
             ? !poolURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !payoutAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            : !rpcURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            : !rpcURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+              (!participationEnabled || !participationURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
     }
 
     private var poolArguments: [String] {
@@ -227,7 +230,9 @@ struct ContentView: View {
     }
 
     private var miningArguments: [String] {
-        (miningMode == "pool" ? poolArguments : commonArguments) + ["--intensity", String(Int(intensity))]
+        (miningMode == "pool" ? poolArguments : commonArguments +
+         (participationEnabled ? ["--participation-url", participationURL.trimmingCharacters(in: .whitespacesAndNewlines)] : [])) +
+         ["--intensity", String(Int(intensity))]
     }
 
     var body: some View {
@@ -267,6 +272,12 @@ struct ContentView: View {
                         Button("Choose…") { chooseCookie() }
                     }
                     TextField("Payout override (optional)", text: $payoutAddress)
+                    Toggle("Share verified work with network monitor", isOn: $participationEnabled)
+                    if participationEnabled {
+                        TextField("Participation collector HTTPS URL", text: $participationURL)
+                        Text("Opt-in. Sends low-difficulty work samples and a pseudonymous worker ID; never sends your RPC cookie or wallet key.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .formStyle(.grouped)

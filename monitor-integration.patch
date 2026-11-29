@@ -1,0 +1,193 @@
+--- a/network-stats/dashboard.py
++++ b/network-stats/dashboard.py
+@@ -35,0 +36,14 @@
++PARTICIPATION_URL = os.environ.get("CATECASH_PARTICIPATION_URL", "http://127.0.0.1:8768/v1/status")
++
++
++def participation_status():
++    try:
++        with urlopen(Request(PARTICIPATION_URL, headers={"Accept": "application/json"}), timeout=1) as response:
++            report = json.load(response)
++        if report.get("network") == "catecash-mainnet" and isinstance(report.get("active_workers"), int):
++            return report
++    except (OSError, ValueError, TypeError, KeyError):
++        pass
++    return None
++
++
+@@ -502,0 +517 @@
++                "participation": participation_status(),
+--- a/network-stats/app.js
++++ b/network-stats/app.js
+@@ -438,0 +439,43 @@
++}
++function renderParticipation(report) {
++  const body = $('participant-workers'); body.replaceChildren();
++  setText('participant-count', report ? number(report.active_workers) : '—');
++  setText('participant-hint', report ? 'Verified work in the last 5 minutes' : 'Collector unavailable');
++  setText('participant-status', report
++    ? `${number(report.active_workers)} opt-in installations active in the last ${number(report.window_seconds / 60)} minutes · checked ${new Date(report.checked_at * 1000).toLocaleTimeString()}`
++    : 'Opt-in collector is offline or not configured.');
++  for (const worker of report?.workers || []) {
++    const row = document.createElement('tr');
++    cell(row, worker.worker, 'mono');
++    cell(row, new Date(worker.last_verified * 1000).toLocaleString());
++    cell(row, number(worker.verified_shares));
++    body.append(row);
++  }
++  if (!body.childElementCount) {
++    const row = document.createElement('tr');
++    const message = document.createElement('td'); message.colSpan = 3;
++    message.textContent = report ? 'No opt-in workers have submitted verified work recently.' : 'Collector unavailable.';
++    row.append(message); body.append(row);
++  }
++}
++function regionLabel(info) {
++  if (!info) return 'Looking up…';
++  if (info.error) return 'Unavailable';
++  const place = [info.geo_country, info.geo_region].filter(Boolean).join(' · ');
++  return place ? `${place} (estimate)` : info.registry_country ? `${info.registry_country} (registration)` : 'Unknown';
++}
++function samePrefix(left, right, bits) {
++  const parse = (ip) => ip.split('.').reduce((value, octet) => ((value << 8) | Number(octet)) >>> 0, 0);
++  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
++  return (parse(left) & mask) === (parse(right) & mask);
++}
++function cidrContains(cidr, ip) {
++  const [network, bitsText] = cidr.split('/');
++  const bits = Number(bitsText);
++  return Number.isInteger(bits) && bits >= 0 && bits <= 32 && samePrefix(network, ip, bits);
++}
++function addPeerFact(body, label, value) {
++  const item = document.createElement('div'); item.className = 'peer-detail-fact';
++  const title = document.createElement('strong'); title.textContent = label;
++  const content = document.createElement('span'); content.textContent = value;
++  item.append(title, content); body.append(item);
+@@ -817,0 +861 @@
++    renderParticipation(data.participation);
+--- a/network-stats/index.html
++++ b/network-stats/index.html
+@@ -163,0 +164 @@
++      <div class="card"><div class="label">Opt-in active workers</div><div class="value" id="participant-count">—</div><div class="hint" id="participant-hint">Verified work in the last 5 minutes</div></div>
+@@ -169,0 +171,5 @@
++    <section class="panel" aria-labelledby="participation-heading" style="margin-bottom:18px">
++      <div class="panel-title"><div><h2 id="participation-heading">Participating miners</h2><p id="participant-status" class="muted">Waiting for the opt-in collector…</p></div></div>
++      <div class="table-wrap"><table><thead><tr><th>Worker ID</th><th>Last verified work</th><th>Verified samples</th></tr></thead><tbody id="participant-workers"></tbody></table></div>
++      <p class="muted">Counts opt-in installations with verified work in the last five minutes. Worker IDs are pseudonymous. This does not count people or miners who do not opt in, and it does not link workers to payout addresses or peer IPs.</p>
++    </section>
+--- a/network-stats/README.md
++++ b/network-stats/README.md
+@@ -1,0 +2,37 @@
++
++## Opt-in mining participation
++
++`../source/catecash-gpu-miner/participation_service.py` is a separate,
++loopback-only collector for miners that
++choose to submit low-difficulty Equihash work samples. It issues a short-lived
++nonce challenge, checks the current mainnet tip and bits, rejects duplicate
++proofs, and verifies Equihash with the existing Rust pool verifier. Its status
++counts pseudonymous worker IDs with a verified share in the last five minutes.
++It cannot count people, silent miners, or all network miners. A miner can use
++multiple IDs, and the proof shows work on the current tip rather than ownership
++of a payout address. No RPC cookie, wallet key, or payout address is sent by
++this protocol.
++
++Build the verifier and start the collector on the machine with a mainnet Zebra
++RPC cookie:
++
++```sh
++cd ../source/catecash-gpu-miner
++cargo build --release --manifest-path pool-verifier/Cargo.toml
++python3 participation_service.py --cookie-file /path/to/local/zebra/.cookie
++```
++
++The collector listens on `127.0.0.1:8768`. Publish only `GET /v1/challenge`
++and `POST /v1/share` through a separate HTTPS reverse proxy with request rate
++and body-size limits; do not publish the monitor or node RPC. Point the Mac
++miner's opt-in collector URL at that HTTPS origin. The local monitor reads
++`http://127.0.0.1:8768/v1/status` by default, or set
++`CATECASH_PARTICIPATION_URL` to another trusted status URL. CateScan can show
++the count when `CATESCAN_PARTICIPATION_STATUS_URL` points to the collector's
++read-only status endpoint. The collector does not start with the dashboard.
++For a hosted collector, `../source/catecash-gpu-miner/participation-image/build.sh`
++creates an allowlisted container build context, and the service unit in that
++folder mounts the node's RPC cookie directory read-only. Build the image on the
++target Linux architecture; do not place the cookie in the build context or
++container environment. Keep `/v1/status` private unless worker IDs are
++intentionally disclosed.
+--- /dev/null
++++ b/network-stats/test_participation.py
+@@ -0,0 +1,73 @@
++from pathlib import Path
++import sys
++import threading
++import time
++import unittest
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "source/catecash-gpu-miner"))
++import participation_service as service
++from solo import mining_job
++
++
++class ParticipationTests(unittest.TestCase):
++    def make_collector(self):
++        collector = service.Collector.__new__(service.Collector)
++        collector.lock = threading.Lock()
++        collector.challenges = {}
++        collector.workers = {}
++        from collections import deque
++        collector.proofs = deque(maxlen=10000)
++        collector.proof_set = set()
++        collector.verifier = Path("/fake/verifier")
++        previous = "ab" * 32
++        def rpc(method, params=None):
++            if method == "getblocktemplate":
++                return {"target": "01" + "00" * 31, "previousblockhash": previous,
++                        "bits": "1d00ffff"}
++            if method == "getblockchaininfo":
++                return {"bestblockhash": previous}
++            raise AssertionError(method)
++        collector.rpc = rpc
++        return collector, previous
++
++    def proof(self, challenge):
++        header = (bytes.fromhex("04000000") +
++                  bytes.fromhex(challenge["previousblockhash"])[::-1] +
++                  bytes(64) + int(time.time()).to_bytes(4, "little") +
++                  bytes.fromhex(challenge["bits"])[::-1])
++        return {"worker_id": "12" * 16, "challenge_id": challenge["challenge_id"],
++                "header": header.hex(), "nonce": challenge["nonce_prefix"] + "00" * 28,
++                "solution": "fd4005" + "00" * 1344}
++
++    def test_share_requires_fresh_challenge_and_unique_verified_proof(self):
++        collector, _ = self.make_collector()
++        challenge = collector.challenge()
++        proof = self.proof(challenge)
++        class Result:
++            returncode = 0
++        with patch.object(service, "SHARE_TARGET", 2**256 - 1), \
++                patch.object(service.subprocess, "run", return_value=Result()) as verifier:
++            self.assertEqual(collector.submit(proof), {"accepted": True})
++            self.assertEqual(collector.status()["active_workers"], 1)
++            verifier.assert_called_once()
++            with self.assertRaisesRegex(ValueError, "duplicate proof"):
++                collector.submit(proof)
++        collector.challenges[challenge["challenge_id"]]["expires_at"] = 0
++        with self.assertRaisesRegex(ValueError, "challenge expired"):
++            collector.submit(proof)
++
++    def test_solver_uses_share_target_and_prefix_without_changing_template(self):
++        template = {"target": "01" + "00" * 31, "version": 4,
++            "previousblockhash": "ab" * 32, "defaultroots": {"merkleroot": "cd" * 32},
++            "blockcommitmentshash": "ef" * 32, "curtime": 123,
++            "bits": "1d00ffff", "mintime": 100, "maxtime": 200}
++        before = repr(template)
++        work = mining_job(template, "7", "0f" + "ff" * 31, "12345678")
++        self.assertTrue(work.startswith(bytes.fromhex("ff" * 31 + "0f").hex().encode()))
++        self.assertTrue(work.endswith(b" 12345678\n"))
++        self.assertEqual(repr(template), before)
++
++
++if __name__ == "__main__":
++    unittest.main()
