@@ -1,5 +1,7 @@
 # Catecash GPU Miner for macOS
 
+[Get started with Codex](CODEX.md): installation, credentials, launch, and monitoring.
+
 Native macOS app for Catecash mining on Apple Silicon. Solo mode uses the Mac's
 GPU through OpenCL to solve Equihash (200,9), obtains work from Catecash Zebra's
 `getblocktemplate`, checks candidate blocks with proposal mode, and sends them
