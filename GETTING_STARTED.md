@@ -54,9 +54,13 @@ the solver. The GPU duty cycle slider defaults to 50%; lower it to 10% for
 more idle time between mining bursts. This limits average activity, while a
 single burst may briefly use the full GPU.
 
-For the experimental Pool mode, select **Pool**, enter the pool's HTTPS URL,
-your transparent payout address, and a worker name. Click **Test Pool** before
-starting. The pool must implement the protocol in [POOL_PLAN.md](POOL_PLAN.md).
+For public mainnet Pool mode, select **Pool** and **Mainnet**, enter
+`https://pool.catecash.com`, your own mainnet transparent payout address, a
+worker name, and either **Proportional** or **PPLNS**. Leave the RPC URL and
+cookie fields empty; they are for Solo mode. Check the live status and payout
+terms at [catecash.com/pool](https://catecash.com/pool/), click **Test Pool**,
+then **Start Mining** only if the pool reports ready with payouts enabled.
+The pool implements the protocol in [POOL_PLAN.md](POOL_PLAN.md).
 The local mock in `tests/smoke_pool.py` verifies the Mac client flow but does
 not validate Equihash or make payments; it must not be used as a public pool.
 

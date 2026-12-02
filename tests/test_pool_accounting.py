@@ -61,6 +61,14 @@ class PoolAccountingTest(unittest.TestCase):
     def test_coinbase_reward_reads_first_output(self):
         self.assertEqual(coinbase_reward_atoms(COINBASE), 500000000000)
 
+    def test_operator_fee_is_recorded_and_only_net_reward_is_allocated(self):
+        self.share("proportional", "A", 1)
+        allocations = self.ledger.record_block("a" * 64, "proportional", 10, 1000,
+                                                operator_fee_bps=100)
+        self.assertEqual(allocations, {"A": 990})
+        self.assertEqual(self.ledger.db.execute("SELECT operator_fee_atoms,operator_fee_bps FROM block_fees").fetchone(),
+                         (10, 100))
+
     def test_payout_reservation_is_durable_and_cannot_double_spend(self):
         self.share("proportional", "A", 1)
         self.ledger.record_block("a" * 64, "proportional", 10, 100)
@@ -98,6 +106,22 @@ class PoolAccountingTest(unittest.TestCase):
         self.assertEqual(self.ledger.available_atoms("A"), 0)
         with self.assertRaisesRegex(RuntimeError, "audit required"):
             self.ledger.reserve_payout("A", 10)
+
+    def test_sweep_is_limited_to_recorded_mature_pool_coinbase(self):
+        self.share("proportional", "A", 1)
+        self.ledger.record_block("a" * 64, "proportional", 10, 100,
+                                 coinbase_txid="b" * 64)
+        with self.assertRaisesRegex(RuntimeError, "mature"):
+            self.ledger.reserve_sweep("b" * 64, 0, 100)
+        self.ledger.reconcile_block("a" * 64, "a" * 64, 240)
+        with self.assertRaisesRegex(RuntimeError, "mature"):
+            self.ledger.reserve_sweep("c" * 64, 0, 100)
+        sweep_id = self.ledger.reserve_sweep("b" * 64, 0, 100)
+        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
+            self.ledger.reserve_sweep("b" * 64, 0, 100)
+        self.ledger.mark_sweep_submitted(sweep_id, "c" * 64)
+        self.ledger.mark_sweep_confirmed(sweep_id)
+        self.assertEqual(self.ledger.sweeps_to_reconcile(), [])
 
 
 if __name__ == "__main__":

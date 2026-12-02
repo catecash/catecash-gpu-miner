@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Development-only Catecash pool coordinator; no reward payouts are implemented."""
+"""Catecash pool coordinator with a separate, gated payout signer."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +15,7 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 from preflight import NETWORKS, rpc
-from pool_accounting import PoolLedger, coinbase_reward_atoms
+from pool_accounting import FEE_DENOMINATOR, PoolLedger, coinbase_reward_atoms
 from solo import double_sha256, header_prefix, solved_block
 from template_work import payout_script, replace_payout
 
@@ -27,11 +27,15 @@ SHARE_TARGET = int("0fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 
 class Pool:
-    def __init__(self, rpc_url, cookie_file, network, operator_address, ledger_path, verifier, development=False):
+    def __init__(self, rpc_url, cookie_file, network, operator_address, ledger_path, verifier,
+                 development=False, operator_fee_bps=0, paid_public=False, signer_heartbeat=None):
         self.rpc_url, self.cookie_file, self.network = rpc_url, cookie_file, network
         self.operator_address = operator_address
         self.ledger_path, self.verifier = ledger_path, verifier
         self.development = development
+        self.operator_fee_bps = operator_fee_bps
+        self.paid_public = paid_public
+        self.signer_heartbeat = signer_heartbeat
         self.lock = threading.RLock()
         self.jobs = {}
         self.template = None
@@ -83,14 +87,28 @@ class Pool:
     def status(self):
         try:
             info = self.check_node()
+            if self.paid_public:
+                self.refresh()
             self.reconcile(int(info["blocks"]))
+            paying = self.paid_public and self.signer_is_ready()
             return {"protocol": "catecash-pool/1", "network": self.network,
-                    "ready": self.development, "height": info["blocks"],
-                    "payouts_enabled": False, "plans": sorted(PLANS),
-                    "warning": "Development service: no miner payouts"}
+                    "ready": self.development or paying, "height": info["blocks"],
+                    "payouts_enabled": paying, "operator_fee_bps": self.operator_fee_bps,
+                    "plans": sorted(PLANS),
+                    "warning": None if paying else "Pool payouts are not available"}
         except (OSError, ValueError, KeyError, RuntimeError):
             return {"protocol": "catecash-pool/1", "network": self.network,
                     "ready": False, "payouts_enabled": False, "plans": sorted(PLANS)}
+
+    def signer_is_ready(self):
+        if self.signer_heartbeat is None:
+            return False
+        health = json.loads(self.signer_heartbeat.read_text(encoding="utf-8"))
+        checked_at = health.get("checked_at")
+        return (health.get("payouts_available") is True and isinstance(checked_at, int)
+                and 0 <= time.time() - checked_at <= 900
+                and not any(row[4] == "reserved" for row in self.ledger.sweeps_to_reconcile())
+                and not any(row[3] in {"reserved", "signed"} for row in self.ledger.payouts_to_reconcile()))
 
     def reconcile(self, tip_height):
         with self.lock:
@@ -105,7 +123,7 @@ class Pool:
             self.reconciled_at = time.monotonic()
 
     def job(self, address, worker, plan):
-        if not self.development:
+        if not (self.development or self.paid_public and self.signer_is_ready()):
             raise RuntimeError("pool is closed until payout accounting is enabled")
         payout_script(address, self.network)
         if not WORKER.fullmatch(worker):
@@ -132,7 +150,7 @@ class Pool:
             return public
 
     def share(self, payload):
-        if not self.development:
+        if not (self.development or self.paid_public and self.signer_is_ready()):
             raise RuntimeError("pool is closed until payout accounting is enabled")
         if not isinstance(payload, dict):
             raise ValueError("share must be a JSON object")
@@ -172,10 +190,12 @@ class Pool:
                     outcome = self._rpc("submitblock", [block.hex()])
                     if outcome is None:
                         self.ledger.record_block(block_hash, job["plan"], template["height"],
-                                                 coinbase_reward_atoms(template["coinbasetxn"]["data"]))
+                                                 coinbase_reward_atoms(template["coinbasetxn"]["data"]),
+                                                 operator_fee_bps=self.operator_fee_bps,
+                                                 coinbase_txid=template["coinbasetxn"]["hash"])
                         self.reconciled_at = 0.0
                     self.template_at = 0.0
-            return {"accepted": True, "payouts_enabled": False}
+            return {"accepted": True, "payouts_enabled": self.paid_public and self.signer_is_ready()}
 
 
 def handler_for(pool):
@@ -228,16 +248,24 @@ def main():
     parser.add_argument("--verifier", type=Path, required=True)
     parser.add_argument("--port", type=int, default=3085)
     parser.add_argument("--development", action="store_true", help="issue unpaid work on loopback for local testing only")
+    parser.add_argument("--operator-fee-bps", type=int, default=100)
+    parser.add_argument("--paid-public", action="store_true")
+    parser.add_argument("--signer-heartbeat", type=Path)
     args = parser.parse_args()
     if urlparse(args.rpc_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
         parser.error("pool Zebra RPC must be on loopback")
     if args.development and args.network == "catecash-mainnet":
         parser.error("unpaid development mining is not allowed on mainnet")
+    if not 0 <= args.operator_fee_bps < FEE_DENOMINATOR:
+        parser.error("operator fee must be between 0 and 9999 basis points")
+    if args.paid_public and (args.network != "catecash-mainnet" or args.development or args.signer_heartbeat is None):
+        parser.error("paid public mode requires mainnet and a signer heartbeat")
     if not args.verifier.is_file() or not os.access(args.verifier, os.X_OK):
         parser.error("pool verifier binary is missing or not executable")
     os.umask(0o077)
     pool = Pool(args.rpc_url, args.cookie_file, args.network, args.operator_address, args.ledger, args.verifier,
-                development=args.development)
+                development=args.development, operator_fee_bps=args.operator_fee_bps,
+                paid_public=args.paid_public, signer_heartbeat=args.signer_heartbeat)
     pool.check_node()
     def stop(_signal, _frame):
         raise SystemExit(0)

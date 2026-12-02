@@ -1,5 +1,19 @@
 # Catecash mining pool plan
 
+## Current public service
+
+Pool 1 runs at `https://pool.catecash.com` when `/v1/status` reports both
+`ready: true` and `payouts_enabled: true`. It supports proportional and PPLNS
+plans on one host. The operator fee is 1%; payments are scheduled daily at a
+1 CATE minimum after 240-block coinbase maturity, a shielded sweep, and
+confirmation. The pool coordinator, signer, HTTPS proxy, and Zebra node are
+separate containers. The first mainnet pool block and miner payment have not
+yet occurred; testnet sweep and payment were confirmed before opening.
+
+The milestones below retain the design history. Operational details are in
+`pool-deploy/README.md` and the public terms are at
+`https://catecash.com/pool/`.
+
 ## Goal
 
 Let a Mac owner enter a Catecash transparent payout address, join a pool, and
@@ -68,18 +82,20 @@ and the actual network target; a share is not necessarily a block.
 
 ## Decisions for the public pool
 
-- Operator fee for each plan; default proposal is 0% for both.
-- Minimum payout and payout interval.
-- Public pool hostname and whether account-free payout address identity is
-  sufficient or worker authentication is needed.
-- Share difficulty policy and minimum supported Mac GPU performance.
+- Operator fee: 1% for either plan.
+- Minimum payout: 1 CATE, scheduled daily after maturity and funding.
+- Public hostname: `pool.catecash.com`; the miner supplies a public payout
+  address and worker name without an account.
+- Share difficulty is the fixed published protocol target. Minimum supported
+  Mac GPU performance remains to be measured from public usage.
 
 ## Host layout
 
 The pool service is a separate container beside an existing Zebra node. It
-uses only the node's loopback RPC and a read-only RPC cookie mount; no node
-software or configuration changes are part of the pool deployment. See
-`pool-deploy/README.md` for the closed-service rehearsal.
+uses only the node's loopback RPC and a read-only RPC cookie mount. Zebra code
+and image are unchanged; miner-1's node configuration uses the dedicated pool
+coinbase address with internal mining and payout rotation disabled. See
+`pool-deploy/README.md` for the public service layout.
 
 A single coordinator separates proportional and PPLNS shares and liabilities.
 Additional hosts may run independent coordinators, each with its own operator
@@ -87,16 +103,14 @@ address, ledger, HTTPS endpoint, and published payout rules. Replicas of one
 pool would need shared durable job and share state, so the current SQLite
 coordinator must not be run as load-balanced replicas.
 
-The pool host will temporarily control each block reward through 240-block
+The pool host temporarily controls each block reward through 240-block
 coinbase maturity and the shielded sweep confirmation. Once funds are
-spendable, a separate signer on that host can distribute them according to
+spendable, a separate signer on that host distributes them according to
 the published payout terms. This required delay cannot be eliminated by
 keeping a zero long-term balance. The signer needs an auditable payout queue,
-transaction receipts, and replay protection before the public gate opens.
+transaction receipts, and replay protection. The first mainnet payment remains
+to be observed after a pool block is found and matures.
 
-Miner-1 currently rotates its Zebra coinbase address daily from a public
-schedule whose spending keys are kept off the host. A paying pool there needs
-a dedicated, backed-up pool key and a stable coinbase address. At launch,
-coordinate disabling that host's rotation timer and change only its miner
-payout setting; leave Zebra code and RPC private. Do not redirect rewards
-before the signer and wallet recovery path are verified.
+Miner-1's prior daily coinbase rotation timer is disabled. Its Zebra config
+now uses the dedicated, backed-up pool key's public address and turns off
+internal mining. Zebra code and RPC remain separate and private.

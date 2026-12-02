@@ -9,8 +9,27 @@ pool.catecash.com {
         reverse_proxy 127.0.0.1:3085
     }
 
+    @job {
+        method GET
+        path /v1/job
+    }
+    handle @job {
+        reverse_proxy 127.0.0.1:3085
+    }
+
+    @share {
+        method POST
+        path /v1/share
+    }
+    handle @share {
+        request_body {
+            max_size 4KB
+        }
+        reverse_proxy 127.0.0.1:3085
+    }
+
     handle {
-        respond "Pool mining is not open" 503
+        respond "Not found" 404
     }
 
     header {

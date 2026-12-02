@@ -2,9 +2,11 @@
 """Check that the development coordinator cannot silently open paid mining."""
 
 import copy
+import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,11 +18,14 @@ NODE_PAYOUT = "yPoqh62pqtcTrm3jLimZn46zTRJGyqmBsg1"
 
 
 class PoolGateTest(unittest.TestCase):
-    def make_pool(self, development=False):
+    def make_pool(self, development=False, paid_public=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        heartbeat = Path(directory.name) / "signer.json"
+        heartbeat.write_text(json.dumps({"checked_at": int(time.time()), "payouts_available": True}))
         pool = Pool("http://127.0.0.1:34342", None, "catecash-devnet", NODE_PAYOUT,
-                    Path(directory.name) / "ledger.sqlite3", Path("/bin/true"), development)
+                    Path(directory.name) / "ledger.sqlite3", Path("/bin/true"), development,
+                    paid_public=paid_public, signer_heartbeat=heartbeat)
         node_template = template()
         node_template["target"] = "0e" + "ff" * 31
         def fake_rpc(method, params):
@@ -55,6 +60,14 @@ class PoolGateTest(unittest.TestCase):
         self.assertNotEqual(job["job_id"], pool.job(ADDRESS, "other", "proportional")["job_id"])
         self.assertEqual(pool.share({"job_id": job["job_id"], "address": ADDRESS,
                                       "worker": "other", "plan": "proportional"})["reason"], "job identity mismatch")
+
+    def test_paid_mode_requires_recent_signer_heartbeat(self):
+        pool = self.make_pool(paid_public=True)
+        self.assertTrue(pool.status()["payouts_enabled"])
+        pool.signer_heartbeat.write_text(json.dumps({"checked_at": 1, "payouts_available": True}))
+        self.assertFalse(pool.status()["payouts_enabled"])
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            pool.job(ADDRESS, "mac", "proportional")
 
 
 if __name__ == "__main__":

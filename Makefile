@@ -15,7 +15,7 @@ $(SOLVER)/blake.o: $(SOLVER)/blake.h
 $(SOLVER)/sha256.o: $(SOLVER)/sha256.h
 
 $(SOLVER)/_kernel.h: $(SOLVER)/input.cl $(SOLVER)/param.h
-	{ printf 'const char *ocl_code = R"_mrb_(\n'; clang -E -P -x c $(SOLVER)/input.cl; printf ')_mrb_";\n'; } > $@
+	clang -E -P -x c $(SOLVER)/input.cl | python3 -c 'import json, sys; print("const char *ocl_code = " + json.dumps(sys.stdin.read()) + ";")' > $@
 
 devices: sa-solver
 	./sa-solver --list

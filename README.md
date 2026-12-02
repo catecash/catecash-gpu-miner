@@ -5,8 +5,8 @@
 Native macOS app for Catecash mining on Apple Silicon. Solo mode uses the Mac's
 GPU through OpenCL to solve Equihash (200,9), obtains work from Catecash Zebra's
 `getblocktemplate`, checks candidate blocks with proposal mode, and sends them
-with `submitblock`. Pool mode is an experimental client for a compatible pool
-service. The miner lives outside the Zebra repository.
+with `submitblock`. Pool mode connects to the public Catecash mainnet pool at
+`https://pool.catecash.com`. The miner lives outside the Zebra repository.
 
 Solo mining can optionally report verified work to the network monitor. In the
 Mac app, enable **Share verified work with network monitor** and enter the
@@ -32,19 +32,20 @@ first RPC check, and mining commands. This repository contains source code;
 generated app bundles, solver binaries, local node state, and RPC credentials
 are excluded.
 
-**[Pool plan](POOL_PLAN.md)** describes the new Pool mode and the server,
-share verification, and payout work required before a public pool launch.
-The app can connect to a compatible prototype pool and submit GPU shares;
-the included mock pool is only for local testing and never pays miners.
-`pool_server.py` is a loopback-only development coordinator. It is closed by
-default, has no payout engine, and refuses unpaid mainnet development mining.
+**[Pool plan](POOL_PLAN.md)** describes the Pool mode and reward rules.
+The public endpoint, connection settings, and live availability are at
+[catecash.com/pool](https://catecash.com/pool/). The included mock pool is
+only for local testing and never pays miners. `pool_server.py` binds to
+loopback, stays closed by default, and refuses unpaid mainnet development mining.
 The Rust verifier in `pool-verifier/` checks submitted Equihash solutions.
 `pool_accounting.py` records separate proportional and PPLNS share rounds in
 SQLite and calculates exact reward allocations after a candidate block. These
-are liabilities only; no transaction is signed or sent.
+are liabilities until a mature recorded coinbase is swept and its miner payment
+is confirmed. `pool_daemon.py` reconciles the chain, invokes a separate signer
+container on the pool host, and pauses on uncertain transactions.
 `pool-image/build.sh` builds a container from an explicit source allowlist,
 keeping local RPC cookies, wallet files, and ledger data out of the image
-build context. The service is not deployed for public mining.
+build context. The public service runs separately from Zebra on miner-1.
 For a local development coordinator on devnet or testnet, the CLI accepts
 `--allow-unpaid-development` only with a loopback pool URL. The Mac app never
 sets this flag.
@@ -52,7 +53,7 @@ The Mac app has a separate pool operator wallet setup. It verifies that an
 imported compressed WIF derives the entered pool receiving address, then stores
 the WIF in this Mac's Keychain with device-only, unlocked access. The wallet
 helper receives WIF over stdin, and neither the pool server nor app settings
-receive it. Payout signing and broadcasting are not implemented yet.
+receive it. Public pool signing happens on the pool host, not on miners' Macs.
 
 ## Build and verify
 

@@ -1,10 +1,18 @@
 # Separate pool service on a miner host
 
-This Compose project runs the pool coordinator **outside Zebra**. It uses the
-existing node's loopback RPC and a read-only mount of its RPC cookie directory. It does
-not change the node image, configuration, or process. The service binds only to
-`127.0.0.1` and remains closed to jobs and shares. It is a deployment rehearsal,
-not a public or paying pool.
+The pool coordinator and signer run as separate containers **outside Zebra**.
+They use the existing node's loopback RPC and a read-only RPC cookie mount.
+The coordinator binds to `127.0.0.1:3085`; Caddy exposes only the HTTPS status,
+job, and share routes at `https://pool.catecash.com`. The node image and code
+are unchanged. On miner-1, the node configuration uses a dedicated pool
+coinbase address and its prior payout rotation timer is disabled.
+
+The public terms are 1% operator fee, 1 CATE minimum, daily payments after
+240-block coinbase maturity and confirmed shielded sweep. The signer reserves
+each sweep and payment before broadcasting. An uncertain result stops further
+payments pending manual reconciliation. Recovery material is backed up in an
+encrypted Mac vault and restricted files on the host. See
+`miner-1-2026-12-01.md` for the deployment history.
 
 ## Prepare one host
 
@@ -39,9 +47,9 @@ not a public or paying pool.
 5. From this directory run `docker compose config --quiet`, then
    `docker compose up -d`. Check `docker compose ps` and
    `curl --fail http://127.0.0.1:3085/v1/status` **on the host**. A healthy
-   closed service reports `ready: false` and `payouts_enabled: false`.
-   `GET /v1/job` must refuse work. No public port or reverse proxy should
-   point to this container.
+   newly installed service reports `ready: false` and `payouts_enabled: false`
+   until its separate signer is healthy and paid mode is explicitly enabled.
+   Keep the public proxy closed during this preparation.
 
 The coordinator has two separate ledgers within one database: proportional
 and PPLNS. A second host can run another independent instance with its own
@@ -49,25 +57,22 @@ ledger and operator address. Independent instances are separate pools; their
 shares and balances must not be merged by copying SQLite files. Use distinct
 ports and state directories if running multiple instances on one host.
 
-The future signer will run as a separate container on the same host. Mount
-its miner key and shielded wallet from restricted host secret storage, read
-only and outside all image build contexts. Give the signer its own writable
-wallet state volume. Do not mount either key into this coordinator container
-or pass keys through environment variables. Coinbase maturity and the
-shielded sweep mean rewards are held temporarily before distribution.
+Build the separate signer with `signer/build.sh`. Mount its miner key and
+shielded recovery wallet read-only from restricted host storage outside all
+image build contexts. The wallet sender makes a short-lived working copy in
+container tmpfs and rescans chain history between confirmed payments. Do not
+mount either key into the coordinator or pass keys through environment
+variables. Coinbase maturity and the shielded sweep mean rewards are held
+temporarily before distribution.
 
-## Public launch gates
+## Operation
 
-Do not publish a URL or accept outside shares until payout signing and
-broadcasting, chain reconciliation, receipts, and an independent balance audit
-are implemented. Publish each pool's fee, minimum payout, interval, maturity,
-reorg policy, and operator address. Rehearse real multiworker mining and
-payouts on devnet and testnet, including stale and duplicate shares, outages,
-restarts, rate limits, and reorganizations. Add HTTPS, request limits, and
-monitoring before exposing a public endpoint. See `../POOL_PLAN.md`.
-
-Stop this rehearsal with `docker compose down`; keep the state directory for
-audit rather than deleting it automatically.
+`GET /v1/status` must report both `ready: true` and `payouts_enabled: true`
+before miners connect. If the signer heartbeat becomes stale or a reserved
+transaction needs reconciliation, the coordinator refuses new jobs and shares.
+Keep the ledger and wallet recovery material for audit; never delete them to
+resolve an uncertain payment. Use `podman stop catecash-pool` to close new work
+and stop the signer separately if payments must pause.
 
 ## Miner-1 deployment
 
@@ -80,13 +85,12 @@ state is `/var/lib/catecash-pool`, owned by the `catecash` account. Podman's
 `unless-stopped` policy and the enabled `podman-restart.service` restore the
 container after reboot. The node container and its configuration are separate.
 
-The public website lists both reward plans as closed. A local status check
-must report `ready: false` and `payouts_enabled: false`; the job route must
-refuse work. The pool container may be stopped with
-`podman stop catecash-pool`. Do not publish or forward port 3085.
+The public website lists proportional and PPLNS plans at the same HTTPS
+origin. The local status endpoint should report `ready: true` and
+`payouts_enabled: true` while the signer is healthy. Port 3085 stays on
+loopback and is never forwarded directly.
 
-`Caddyfile` is the first public HTTPS gate. It proxies only `GET /v1/status`
-and returns HTTP 503 for every other request, including jobs and shares.
-Do not route those endpoints to the coordinator until the payout signer,
-ledger, and public launch tests have passed. Keep Caddy certificate storage
-on a restricted persistent volume outside its image build context.
+`Caddyfile` proxies only `GET /v1/status`, `GET /v1/job`, and
+`POST /v1/share`; other routes return 404. The share route has a 4 KB body
+limit. Keep Caddy certificate storage on a restricted persistent volume
+outside its image build context.
