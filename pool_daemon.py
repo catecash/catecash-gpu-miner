@@ -62,7 +62,10 @@ def cycle(ledger, args, now=None, broadcast=True):
     if ledger.state_value("last_payout_day") != day and not payouts:
         payment = send_one(ledger, args.wallet_send, args.wallet_file, args.indexer,
                            MINIMUM_ATOMS, MAXIMUM_ATOMS, send=broadcast)
-        if payment is None and broadcast:
+        if payment is None and broadcast and ledger.db.execute(
+                "SELECT 1 FROM sweeps WHERE state='confirmed' LIMIT 1").fetchone():
+            # A newly submitted sweep has no funded balance yet. Keep today's
+            # payout window open until that reward confirms.
             ledger.set_state_value("last_payout_day", day)
         elif payment is not None:
             payments.append(payment)

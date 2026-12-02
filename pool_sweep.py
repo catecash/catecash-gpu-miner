@@ -52,7 +52,10 @@ def sweep_one(ledger, sweep_bin, key_file, recipient, operator_address, indexer,
             or match is None):
         raise ValueError("sweep preview does not match the pool")
     reward_atoms = atoms(values.get("amount", "")) + atoms(values.get("fee", ""))
-    coinbase_txid, output_index = match.group(1).lower(), int(match.group(2))
+    # The transfer utility prints the indexer's raw UTXO txid bytes. Zebra's
+    # block template, RPC, and ledger use the reversed display order.
+    coinbase_txid = bytes.fromhex(match.group(1))[::-1].hex()
+    output_index = int(match.group(2))
     if not send:
         return {"coinbase_txid": coinbase_txid, "output_index": output_index,
                 "reward_atoms": reward_atoms, "mode": "preview"}

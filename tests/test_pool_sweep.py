@@ -12,7 +12,7 @@ from pool_accounting import PoolLedger
 from pool_sweep import sweep_one
 
 
-COINBASE = "b" * 64
+COINBASE = "47ccfb73b05a4e189b76ebc1ac98751df9a201358989820dd54b9f8d3bc79c15"
 SWEEP = "c" * 64
 RECIPIENT = "catet1example"
 OPERATOR = "CaExample"
@@ -29,9 +29,10 @@ class SweepTest(unittest.TestCase):
         self.ledger.reconcile_block("a" * 64, "a" * 64, 240)
 
     def output(self, mode, coinbase=COINBASE):
+        wire_txid = bytes.fromhex(coinbase)[::-1].hex()
         text = (f"network: catecash-mainnet\nminer: {OPERATOR}\nrecipient: {RECIPIENT}\n"
                 f"amount: 0.99990000 CATE\nfee: 0.00010000 CATE\n"
-                f"reward height: 10\ntarget height: 250\ninput: {coinbase}:0\nmode: {mode}\n")
+                f"reward height: 10\ntarget height: 250\ninput: {wire_txid}:0\nmode: {mode}\n")
         return text + (f"txid: {SWEEP}\n" if mode == "broadcast" else "")
 
     def run_sweep(self, runner, send=True):
@@ -43,6 +44,7 @@ class SweepTest(unittest.TestCase):
             mode = "broadcast" if "--send" in command else "preview"
             return subprocess.CompletedProcess(command, 0, self.output(mode), "")
         receipt = self.run_sweep(runner)
+        self.assertEqual(receipt["coinbase_txid"], COINBASE)
         self.assertEqual(receipt["txid"], SWEEP)
         self.assertEqual(self.ledger.sweeps_to_reconcile()[0][4], "submitted")
         with self.assertRaisesRegex(RuntimeError, "reconciliation"):

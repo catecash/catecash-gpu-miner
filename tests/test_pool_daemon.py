@@ -14,6 +14,24 @@ from pool_accounting import PoolLedger
 
 
 class DaemonPreviewTest(unittest.TestCase):
+    def test_broadcast_keeps_payout_day_open_while_sweep_is_unconfirmed(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        base = Path(directory.name)
+        ledger = PoolLedger(base / "ledger.sqlite3")
+        args = SimpleNamespace(rpc_url="http://127.0.0.1:34332",
+                               cookie_file=base / "cookie", sweep_bin=base / "sweep",
+                               miner_key=base / "key", shielded_address="shielded",
+                               operator_address="operator", indexer="https://wallet.catecash.com",
+                               wallet_send=base / "wallet-send", wallet_file=base / "wallet.dat",
+                               heartbeat=base / "heartbeat.json")
+        with patch.object(pool_daemon, "reconcile", return_value=[]), \
+             patch.object(pool_daemon, "sweep_one", return_value={"mode": "submitted"}), \
+             patch.object(pool_daemon, "send_one", return_value=None):
+            pool_daemon.cycle(ledger, args, now=1_700_000_000)
+        self.assertIsNone(ledger.state_value("last_payout_day"))
+        self.assertTrue(args.heartbeat.exists())
+
     def test_preview_never_broadcasts_or_writes_heartbeat(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
