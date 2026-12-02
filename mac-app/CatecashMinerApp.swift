@@ -182,6 +182,8 @@ final class MinerRunner: ObservableObject {
         log = String(visibleLines.joined(separator: "\n").prefix(30_000))
         if message.contains("Accepted block at height") { status = "Block accepted" }
         else if message.contains("Accepted share ") { status = "Share accepted" }
+        else if message.contains("Waiting for Zebra to finish syncing") { status = "Waiting for node sync" }
+        else if message.contains("Zebra is ready; starting GPU work") { status = "Starting GPU work…" }
         else if message.contains("Working on height") { status = "Mining" }
     }
 }

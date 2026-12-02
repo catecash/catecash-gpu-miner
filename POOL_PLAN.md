@@ -22,7 +22,7 @@ miners according to published rules. The existing solo miner remains available.
    submissions, then run block candidates through Zebra proposal mode and
    `submitblock`. Do not treat a hash-only check as share validation.
 3. **Accounting and payouts.** Accepted shares and block allocations now have
-   a prototype SQLite ledger. It credits a block only after 120 confirmations
+   a prototype SQLite ledger. It credits a block only after 240 confirmations
    and removes credits if a recorded block is orphaned. The operator requested
    both proportional and PPLNS
    plans. Treat them as separate pools, each with its own work, accepted-share
@@ -30,9 +30,16 @@ miners according to published rules. The existing solo miner remains available.
    and their own public payout address. Publish the exact rules, fee, minimum
    payout, maturity and reorg policy before accepting public miners. Add a
    chain reconciler, payout signer, payment receipts, and independent balance
-   audit. The operator wallet is now verified and stored encrypted in the Mac
-   Keychain. Implement signing on the operator's Mac and keep the key off the
-   pool service and other miners' clients.
+   audit. The Mac app can verify an operator WIF and store it in its local
+   Keychain. For the public pool, signing will instead run in a separate
+   container on the pool host, with read-only mounted key files outside the
+   image and build context. The coordinator and miners never receive keys.
+   Transparent coinbase outputs cannot be spent directly to transparent miner
+   payouts: the operator must sweep mature coinbase rewards into a shielded
+   wallet, then send exact payouts from that wallet. The existing
+   `catecash-miner-transfer` utility is a manual starting point, not a pool
+   payout engine. See the [Zcash transaction consensus rule](https://zips.z.cash/protocol/protocol.pdf#txnconsensus)
+   and the local transfer utility guide in `../zingolib/utilities/catecash-miner-transfer/README.md`.
 4. **Release gate.** Rehearse end to end on devnet and testnet with multiple
    workers. Test stale and duplicate shares, invalid Equihash, nonce prefix
    collisions, chain reorganizations, node outages, reconnects, rate limits,
@@ -66,3 +73,30 @@ and the actual network target; a share is not necessarily a block.
 - Public pool hostname and whether account-free payout address identity is
   sufficient or worker authentication is needed.
 - Share difficulty policy and minimum supported Mac GPU performance.
+
+## Host layout
+
+The pool service is a separate container beside an existing Zebra node. It
+uses only the node's loopback RPC and a read-only RPC cookie mount; no node
+software or configuration changes are part of the pool deployment. See
+`pool-deploy/README.md` for the closed-service rehearsal.
+
+A single coordinator separates proportional and PPLNS shares and liabilities.
+Additional hosts may run independent coordinators, each with its own operator
+address, ledger, HTTPS endpoint, and published payout rules. Replicas of one
+pool would need shared durable job and share state, so the current SQLite
+coordinator must not be run as load-balanced replicas.
+
+The pool host will temporarily control each block reward through 240-block
+coinbase maturity and the shielded sweep confirmation. Once funds are
+spendable, a separate signer on that host can distribute them according to
+the published payout terms. This required delay cannot be eliminated by
+keeping a zero long-term balance. The signer needs an auditable payout queue,
+transaction receipts, and replay protection before the public gate opens.
+
+Miner-1 currently rotates its Zebra coinbase address daily from a public
+schedule whose spending keys are kept off the host. A paying pool there needs
+a dedicated, backed-up pool key and a stable coinbase address. At launch,
+coordinate disabling that host's rotation timer and change only its miner
+payout setting; leave Zebra code and RPC private. Do not redirect rewards
+before the signer and wallet recovery path are verified.

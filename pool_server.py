@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -234,10 +235,19 @@ def main():
         parser.error("unpaid development mining is not allowed on mainnet")
     if not args.verifier.is_file() or not os.access(args.verifier, os.X_OK):
         parser.error("pool verifier binary is missing or not executable")
+    os.umask(0o077)
     pool = Pool(args.rpc_url, args.cookie_file, args.network, args.operator_address, args.ledger, args.verifier,
                 development=args.development)
     pool.check_node()
-    ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(pool)).serve_forever()
+    def stop(_signal, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(pool)) as server:
+            server.serve_forever()
+    finally:
+        pool.ledger.db.close()
 
 
 if __name__ == "__main__":

@@ -1091,21 +1091,29 @@ void mining_mode(cl_context ctx, cl_command_queue queue,
     uint8_t		target[SHA256_DIGEST_SIZE];
     char		job_id[256];
     size_t		fixed_nonce_bytes = 0;
-    uint64_t		i;
     uint64_t		total = 0;
     uint32_t		shares;
     uint64_t		total_shares = 0;
     uint64_t		t0 = 0, t1;
+    int                 have_job = 0;
     uint64_t		status_period = 500e3; // time (usec) between statuses
-    for (i = 0; ; i++)
+    for (;;)
       {
-        // iteration #0 always reads a job or else there is nothing to do
-        if (read_last_line(line, sizeof (line), !i))
+        // A pause command stops work on a template that can no longer be checked.
+        if (read_last_line(line, sizeof (line), !have_job))
+          {
+            if (!strcmp(line, "pause"))
+              {
+                have_job = 0;
+                continue;
+              }
             mining_parse_job(line,
                     target, sizeof (target),
                     job_id, sizeof (job_id),
                     header, ZCASH_BLOCK_HEADER_LEN,
                     &fixed_nonce_bytes);
+            have_job = 1;
+          }
         struct timespec work_start, work_end;
         get_time(&work_start);
         total += solve_equihash(ctx, queue, k_init_ht, k_rounds, k_sols, buf_ht,

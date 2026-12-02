@@ -3,8 +3,8 @@
 network = "CatecashMainnet"
 listen_addr = "127.0.0.1:34333"
 initial_mainnet_peers = []
-initial_testnet_peers = ["mainnet.catecash.com:34333"]
-peerset_initial_target_size = 1
+initial_testnet_peers = ["mainnet.catecash.com:34333", "178.104.149.171:34333", "178.105.239.117:34333", "2.31.179.185:34333", "136.87.24.251:34333"]
+peerset_initial_target_size = 5
 cache_dir = false
 
 [state]

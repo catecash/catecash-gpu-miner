@@ -13,10 +13,11 @@ import selectors
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from preflight import NETWORKS, rpc
+from preflight import NETWORKS, RPCError, rpc
 from template_work import prepare_template
 
 
@@ -111,8 +112,24 @@ def double_sha256(data: bytes) -> bytes:
     return hashlib.sha256(hashlib.sha256(data).digest()).digest()
 
 
+def retryable_rpc_error(error: Exception) -> bool:
+    """Retry transport loss and Zebra's temporary sync gate, not bad credentials."""
+    if isinstance(error, RPCError):
+        return error.code == -10
+    return isinstance(error, OSError) and not isinstance(
+        error, (HTTPError, FileNotFoundError, PermissionError))
+
+
 def run(args: argparse.Namespace) -> int:
-    info = rpc(args.rpc_url, args.cookie_file, "getblockchaininfo", [])
+    while True:
+        try:
+            info = rpc(args.rpc_url, args.cookie_file, "getblockchaininfo", [])
+            break
+        except (OSError, RPCError) as error:
+            if not retryable_rpc_error(error):
+                raise
+            print("RPC unavailable at startup; retrying", flush=True)
+            time.sleep(max(2.0, args.poll_seconds))
     network = str(info.get("chain", "")).lower()
     if network != args.network:
         raise ValueError(f"node is on {network!r}, expected {args.network!r}")
@@ -143,12 +160,76 @@ def run(args: argparse.Namespace) -> int:
         next_poll = 0.0
         accepted = 0
         samples = deque()
+        waiting_reason = None
+        pending = None
+
+        def pause_work(reason: str) -> None:
+            nonlocal current, waiting_reason
+            if current is not None:
+                proc.stdin.write(b"pause\n")
+                proc.stdin.flush()
+                current = None
+            if waiting_reason != reason:
+                print(reason, flush=True)
+            waiting_reason = reason
+
         print(f"Mining {network} on GPU device {args.device} at {args.intensity}% average GPU duty cycle", flush=True)
         while True:
             if proc.poll() is not None:
                 raise RuntimeError(f"GPU solver exited with status {proc.returncode}")
             if time.monotonic() >= next_poll:
-                template = rpc(args.rpc_url, args.cookie_file, "getblocktemplate", [])
+                if pending is not None:
+                    try:
+                        if pending["stage"] == "proposal":
+                            proposal = rpc(args.rpc_url, args.cookie_file, "getblocktemplate",
+                                           [{"mode": "proposal", "data": pending["block"].hex()}])
+                            if proposal is not None:
+                                print(f"Node rejected block proposal: {proposal}", file=sys.stderr, flush=True)
+                                pending = None
+                            else:
+                                pending["stage"] = "submit"
+                        if pending is not None:
+                            result = rpc(args.rpc_url, args.cookie_file, "submitblock",
+                                         [pending["block"].hex()])
+                            accepted_block = result is None
+                            if not accepted_block:
+                                # A reset after submission can hide the success reply. A
+                                # duplicate response is success only if this is the active block.
+                                try:
+                                    accepted_block = (rpc(args.rpc_url, args.cookie_file,
+                                                          "getblockhash", [pending["height"]])
+                                                      == pending["hash"])
+                                except RPCError:
+                                    pass
+                            if accepted_block:
+                                accepted += 1
+                                print(f"Accepted block at height {pending['height']}: {pending['hash']}", flush=True)
+                                if args.max_blocks and accepted >= args.max_blocks:
+                                    return 0
+                            else:
+                                print(f"Node rejected block: {result}", file=sys.stderr, flush=True)
+                            pending = None
+                        next_poll = 0.0
+                    except (OSError, RPCError) as error:
+                        if not retryable_rpc_error(error):
+                            raise
+                        pause_work("RPC interrupted; retrying block submission")
+                        next_poll = time.monotonic() + max(2.0, args.poll_seconds)
+                    continue
+                try:
+                    template = rpc(args.rpc_url, args.cookie_file, "getblocktemplate", [])
+                except (OSError, RPCError) as error:
+                    if not retryable_rpc_error(error):
+                        raise
+                    pause_work("Waiting for Zebra to finish syncing before mining"
+                               if isinstance(error, RPCError) else
+                               "RPC connection interrupted; retrying")
+                    next_poll = time.monotonic() + max(2.0, args.poll_seconds)
+                    continue
+                if waiting_reason:
+                    print("Zebra is ready; starting GPU work" if "syncing" in waiting_reason
+                          else "RPC reconnected; starting GPU work", flush=True)
+                    waiting_reason = None
                 if args.payout_address:
                     template = prepare_template(template, args.payout_address, network)
                 if challenge and challenge["previousblockhash"] != template["previousblockhash"]:
@@ -242,21 +323,8 @@ def run(args: argparse.Namespace) -> int:
                         "header": header_prefix(template).hex(), "nonce": nonce.hex(),
                         "solution": solution_hex})
                 continue
-            block = solved_block(template, nonce, encoded_solution)
-            proposal = rpc(args.rpc_url, args.cookie_file, "getblocktemplate",
-                           [{"mode": "proposal", "data": block.hex()}])
-            if proposal is not None:
-                print(f"Node rejected block proposal: {proposal}", file=sys.stderr)
-                next_poll = 0.0
-                continue
-            result = rpc(args.rpc_url, args.cookie_file, "submitblock", [block.hex()])
-            if result is None:
-                accepted += 1
-                print(f"Accepted block at height {template['height']}: {block_hash[::-1].hex()}", flush=True)
-                if args.max_blocks and accepted >= args.max_blocks:
-                    return 0
-            else:
-                print(f"Node rejected block: {result}", file=sys.stderr)
+            pending = {"stage": "proposal", "block": solved_block(template, nonce, encoded_solution),
+                       "height": template["height"], "hash": block_hash[::-1].hex()}
             next_poll = 0.0
     finally:
         if participation_pool is not None:

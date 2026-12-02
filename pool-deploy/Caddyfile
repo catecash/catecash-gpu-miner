@@ -1,0 +1,21 @@
+pool.catecash.com {
+    encode zstd gzip
+
+    @status {
+        method GET
+        path /v1/status
+    }
+    handle @status {
+        reverse_proxy 127.0.0.1:3085
+    }
+
+    handle {
+        respond "Pool mining is not open" 503
+    }
+
+    header {
+        Cache-Control "no-store"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+}

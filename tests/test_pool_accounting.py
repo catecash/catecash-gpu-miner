@@ -30,8 +30,8 @@ class PoolAccountingTest(unittest.TestCase):
         self.share("pplns", "C", 4)
         self.assertEqual(self.ledger.record_block("a" * 64, "proportional", 10, 100), {"A": 67, "B": 33})
         self.assertEqual(self.ledger.balance_atoms("A"), 0)
-        self.assertEqual(self.ledger.reconcile_block("a" * 64, "a" * 64, 119), "pending")
-        self.assertEqual(self.ledger.reconcile_block("a" * 64, "a" * 64, 120), "mature")
+        self.assertEqual(self.ledger.reconcile_block("a" * 64, "a" * 64, 239), "pending")
+        self.assertEqual(self.ledger.reconcile_block("a" * 64, "a" * 64, 240), "mature")
         self.assertEqual(self.ledger.balance_atoms("A"), 67)
         self.assertEqual(self.ledger.reconcile_block("a" * 64, "b" * 64, 0), "orphaned")
         self.assertEqual(self.ledger.balance_atoms("A"), 0)
@@ -60,6 +60,44 @@ class PoolAccountingTest(unittest.TestCase):
 
     def test_coinbase_reward_reads_first_output(self):
         self.assertEqual(coinbase_reward_atoms(COINBASE), 500000000000)
+
+    def test_payout_reservation_is_durable_and_cannot_double_spend(self):
+        self.share("proportional", "A", 1)
+        self.ledger.record_block("a" * 64, "proportional", 10, 100)
+        self.ledger.reconcile_block("a" * 64, "a" * 64, 240)
+        self.assertEqual(self.ledger.available_atoms("A"), 100)
+        payout = self.ledger.reserve_payout("A", 20, 60)
+        self.assertEqual(payout["amount_atoms"], 60)
+        self.assertEqual(self.ledger.available_atoms("A"), 40)
+        reopened = PoolLedger(self.path)
+        self.assertEqual(reopened.available_atoms("A"), 40)
+        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
+            reopened.reserve_payout("A", 20)
+        reopened.mark_payout_signed(payout["id"], "b" * 64)
+        self.assertEqual(reopened.payouts_to_reconcile()[0][4], "b" * 64)
+        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
+            reopened.reserve_payout("A", 20)
+        reopened.mark_payout_submitted(payout["id"])
+        self.assertEqual(reopened.reserve_payout("A", 50), None)
+        next_payout = reopened.reserve_payout("A", 20)
+        self.assertEqual(next_payout["amount_atoms"], 40)
+        self.assertEqual(reopened.available_atoms("A"), 0)
+        reopened.mark_payout_signed(next_payout["id"], "c" * 64)
+        reopened.mark_payout_submitted(next_payout["id"])
+        reopened.mark_payout_confirmed(payout["id"])
+        self.assertEqual(reopened.available_atoms("A"), 0)
+
+    def test_reorg_after_reservation_stops_new_payouts(self):
+        self.share("proportional", "A", 1)
+        self.ledger.record_block("a" * 64, "proportional", 10, 100)
+        self.ledger.reconcile_block("a" * 64, "a" * 64, 240)
+        payout = self.ledger.reserve_payout("A", 10)
+        self.ledger.mark_payout_signed(payout["id"], "b" * 64)
+        self.ledger.mark_payout_submitted(payout["id"])
+        self.ledger.reconcile_block("a" * 64, "c" * 64, 0)
+        self.assertEqual(self.ledger.available_atoms("A"), 0)
+        with self.assertRaisesRegex(RuntimeError, "audit required"):
+            self.ledger.reserve_payout("A", 10)
 
 
 if __name__ == "__main__":

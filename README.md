@@ -98,6 +98,16 @@ expose a way to reserve a fixed fraction of GPU cores for this app.
 Closing the window stops mining. Settings contain only the public wallet
 address, endpoint, and cookie file path, never the cookie contents.
 
+For an RPC reached through an SSH tunnel, keep the cookie in a private local
+directory outside macOS-protected Desktop folders, such as
+`~/Library/Application Support/Catecash Miner/rpc/` (directory mode `700`,
+cookie mode `600`). An adjacent file named like `miner3-rpc.refresh.json` can
+provide `ssh_host`, `ssh_identity`, and `remote_cookie` for the corresponding
+`miner3-rpc.cookie`. When Zebra rotates its cookie and returns HTTP 401, both
+**Test RPC** and solo mining fetch the current cookie over SSH without printing
+it. The SSH tunnel itself must stay running. A transient RPC reset or Zebra
+sync error pauses stale GPU work and retries instead of stopping the app.
+
 To rebuild after changing code, run `mac-app/build.sh`. For distribution,
 sign the bundle with your own Developer ID Application identity and notarize it.
 `mac-app/sign.sh 'Developer ID Application: YOUR IDENTITY'` signs a built bundle.
@@ -161,9 +171,12 @@ state and a test payout address with no known private key.
 ## Local Catecash mainnet candidate
 
 `local-mainnet/` runs a separate local node on `127.0.0.1:34332`, with its own
-chain state and RPC cookie. It uses the documented candidate binary from the
-operator's mainnet host, SHA-256
-`742d7f0a484dd0514bec52fd7970da82592d6e1642395fcbc88a32d971e80f6e`.
+chain state and RPC cookie. Its binary must match the active mainnet consensus
+rules. The height-25,250 NU7 difficulty rollout uses the ARM64 binary with
+SHA-256 `977d461705173ef93b26a2aa69993dc41d71f4bbbfc092e8a7985bcb1e01f806`.
+The earlier binary, SHA-256
+`742d7f0a484dd0514bec52fd7970da82592d6e1642395fcbc88a32d971e80f6e`,
+must not mine at or above height 25,250.
 The binary is ignored by Git and the cookie is never included in the image.
 The node's genesis must be
 `050bf7476db81684aeb38337fc931bd8bc4480fde43fb0a14fef172f85c5c323`.

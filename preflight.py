@@ -4,8 +4,13 @@
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
+import re
+import shlex
+import subprocess
 import sys
+import tempfile
 from typing import Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -15,20 +20,73 @@ from urllib.request import Request, urlopen
 NETWORKS = {"catecash-mainnet", "catecash-testnet", "catecash-devnet"}
 
 
+class RPCError(RuntimeError):
+    def __init__(self, method: str, error):
+        self.code = error.get("code") if isinstance(error, dict) else None
+        super().__init__(f"{method}: {error}")
+
+
+def refresh_rpc_cookie(cookie_file: Path) -> bool:
+    """Refresh an ignored local cookie using its adjacent SSH configuration."""
+    config_file = cookie_file.with_suffix(".refresh.json")
+    if not config_file.is_file():
+        return False
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    host = config["ssh_host"]
+    identity = Path(config["ssh_identity"])
+    remote_cookie = config["remote_cookie"]
+    if not (re.fullmatch(r"[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+", host)
+            and identity.is_file() and remote_cookie.startswith("/")
+            and "\n" not in remote_cookie):
+        raise ValueError("invalid RPC cookie refresh configuration")
+    command = ["/usr/bin/ssh", "-i", str(identity), "-o", "BatchMode=yes",
+               "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+               host, "cat -- " + shlex.quote(remote_cookie)]
+    result = subprocess.run(command, capture_output=True, timeout=15)
+    cookie = result.stdout.strip()
+    if result.returncode or b":" not in cookie or b"\n" in cookie:
+        raise ConnectionError("could not refresh RPC authentication over SSH")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cookie_file.parent, prefix=".rpc-cookie-",
+                                         delete=False) as output:
+            temporary = Path(output.name)
+            os.chmod(temporary, 0o600)
+            output.write(cookie + b"\n")
+        os.replace(temporary, cookie_file)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print("RPC authentication refreshed", flush=True)
+    return True
+
+
 def rpc(url: str, cookie: Optional[Path], method: str, params: list):
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
-    headers = {"Content-Type": "application/json"}
-    if cookie is not None:
-        user_password = cookie.read_text(encoding="utf-8").strip()
-        if ":" not in user_password:
-            raise ValueError("RPC cookie has no user:password separator")
-        authorization = base64.b64encode(user_password.encode("utf-8")).decode("ascii")
-        headers["Authorization"] = f"Basic {authorization}"
-    request = Request(url, payload, headers)
-    with urlopen(request, timeout=15) as response:
-        result = json.load(response)
+    for attempt in range(2):
+        headers = {"Content-Type": "application/json"}
+        if cookie is not None:
+            user_password = cookie.read_text(encoding="utf-8").strip()
+            if ":" not in user_password:
+                raise ValueError("RPC cookie has no user:password separator")
+            authorization = base64.b64encode(user_password.encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {authorization}"
+        request = Request(url, payload, headers)
+        try:
+            with urlopen(request, timeout=15) as response:
+                result = json.load(response)
+            break
+        except HTTPError as error:
+            if error.code != 401 or cookie is None or not cookie.with_suffix(".refresh.json").is_file():
+                raise
+            if attempt:
+                raise ConnectionError("RPC authentication still unavailable; retrying") from error
+            try:
+                refresh_rpc_cookie(cookie)
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as refresh_error:
+                raise ConnectionError("RPC authentication refresh failed; retrying") from refresh_error
     if result.get("error"):
-        raise RuntimeError(f"{method}: {result['error']}")
+        raise RPCError(method, result["error"])
     return result["result"]
 
 

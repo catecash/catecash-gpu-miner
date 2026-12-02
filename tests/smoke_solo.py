@@ -4,6 +4,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,8 @@ def template():
 class Handler(BaseHTTPRequestHandler):
     calls = []
     node_payout = False
+    template_failures = 0
+    reset_method = None
 
     def log_message(self, *_args):
         pass
@@ -47,13 +50,24 @@ class Handler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = request["method"]
         self.calls.append(method)
+        if type(self).reset_method == (method, bool(request["params"])):
+            type(self).reset_method = None
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.connection.close()
+            return
+        error = None
         if method == "getblockchaininfo":
             result = {"chain": "catecash-devnet", "blocks": 0}
         elif method == "getblocktemplate" and request["params"] and request["params"][0].get("mode") == "proposal":
             result = None
         elif method == "getblocktemplate":
             assert request["params"] == []
-            result = template()
+            if type(self).template_failures:
+                type(self).template_failures -= 1
+                error = {"code": -10, "message": "Zebra has not synced to the chain tip"}
+                result = None
+            else:
+                result = template()
         elif method == "submitblock":
             block = bytes.fromhex(request["params"][0])
             expected = template() if self.node_payout else prepare_template(template(), ADDRESS, "catecash-devnet")
@@ -68,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             result = None
         else:
             raise AssertionError(method)
-        data = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result, "error": None}).encode()
+        data = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result, "error": error}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -78,6 +92,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     Handler.node_payout = "--node-payout" in sys.argv
+    Handler.template_failures = 1 if "--sync-delay" in sys.argv else 0
+    Handler.reset_method = ("getblocktemplate", True) if "--rpc-reset-proposal" in sys.argv else \
+        ("getblocktemplate", False) if "--rpc-reset-template" in sys.argv else None
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -96,6 +113,13 @@ def main():
             result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, timeout=20)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "Accepted block at height 7727" in result.stdout, result.stdout
+        if "--sync-delay" in sys.argv:
+            assert "Waiting for Zebra to finish syncing" in result.stdout, result.stdout
+            assert "Zebra is ready; starting GPU work" in result.stdout, result.stdout
+        if "--rpc-reset-proposal" in sys.argv:
+            assert "RPC interrupted; retrying block submission" in result.stdout, result.stdout
+        if "--rpc-reset-template" in sys.argv:
+            assert "RPC connection interrupted; retrying" in result.stdout, result.stdout
         assert "getblocktemplatetoaddress" not in Handler.calls, Handler.calls
         assert "submitblock" in Handler.calls, Handler.calls
         print("GPU solo RPC smoke test passed")
