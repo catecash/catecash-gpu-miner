@@ -20,5 +20,10 @@ Miner-3's config was backed up under
 was restarted. The mining container is now directly connected to
 `10.58.1.1:34333` (miner-1), `10.58.1.2:34333` (miner-2), and
 `10.58.1.3:34333` (gateway). The pool stayed ready and accepted additional
-shares. No post-change pool block had been found at the time of this check;
-the effect on the orphan rate still needs observation.
+shares. The next pool-found block, height 26418 and hash
+`0010aac0263bcab4367b114c6d50f2d6cab5925f75e9995a4e9ff7586fa21bc1`,
+was downloaded and verified by miner-3's mining container. Miner-1 and
+miner-3 both reported it as canonical after the chain reached height 26421.
+It still needs 240 confirmations before sweep and payment; this one surviving
+block is evidence that propagation improved, while long-run orphan rate still
+needs observation.
