@@ -14,8 +14,8 @@ $(SOLVER)/main.o: $(SOLVER)/_kernel.h $(SOLVER)/blake.h $(SOLVER)/param.h $(SOLV
 $(SOLVER)/blake.o: $(SOLVER)/blake.h
 $(SOLVER)/sha256.o: $(SOLVER)/sha256.h
 
-$(SOLVER)/_kernel.h: $(SOLVER)/input.cl $(SOLVER)/param.h
-	clang -E -P -x c $(SOLVER)/input.cl | python3 -c 'import json, sys; print("const char *ocl_code = " + json.dumps(sys.stdin.read()) + ";")' > $@
+$(SOLVER)/_kernel.h: $(SOLVER)/input.cl $(SOLVER)/param.h $(SOLVER)/embed_kernel.py
+	python3 $(SOLVER)/embed_kernel.py $(SOLVER)/input.cl $@
 
 devices: sa-solver
 	./sa-solver --list
