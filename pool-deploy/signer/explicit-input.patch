@@ -1,0 +1,28 @@
+--- a/utilities/catecash-miner-transfer/src/miner_sweep.rs
++++ b/utilities/catecash-miner-transfer/src/miner_sweep.rs
+@@ -23,0 +24 @@
++    input: Option<(String, u32)>,
+@@ -35,0 +37 @@
++    let mut selected_input = None;
+@@ -49,0 +52,8 @@
++            "--input" => {
++                let (txid, index) = value.split_once(':').ok_or("invalid input outpoint")?;
++                if txid.len() != 64 || !txid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++                    return Err("invalid input transaction ID".to_owned());
++                }
++                let index = index.parse::<u32>().map_err(|_| "invalid input index")?;
++                selected_input = Some((txid.to_ascii_lowercase(), index));
++            }
+@@ -58,0 +69 @@
++        input: selected_input,
+@@ -109,0 +121,3 @@
++                && args.input.as_ref().is_none_or(|(txid, index)| {
++                    hex::encode(&utxo.txid) == *txid && utxo.index.to_string() == index.to_string()
++                })
+@@ -111 +125,5 @@
+-        .ok_or("no mature mining reward is available")?;
++        .ok_or(if args.input.is_some() {
++            "selected mature mining reward is unavailable"
++        } else {
++            "no mature mining reward is available"
++        })?;

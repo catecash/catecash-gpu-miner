@@ -74,6 +74,29 @@ Keep the ledger and wallet recovery material for audit; never delete them to
 resolve an uncertain payment. Use `podman stop catecash-pool` to close new work
 and stop the signer separately if payments must pause.
 
+### Manually recover an uncertain sweep
+
+Stop the signer and keep the public pool closed. Back up the ledger, signer
+heartbeat, and payment wallet to restricted host storage. Verify the reserved
+coinbase output is canonical and unspent on every managed node, including each
+node's mempool. Inspect the ledger and wallet history for a previous broadcast.
+
+The signer image includes `pool_manual_recovery.py`. Give it the exact sweep ID,
+coinbase transaction ID in RPC display order, output index, and amount in atoms,
+plus the same paths and public addresses used by the signer. Its default mode
+is a dry run: it checks the ledger, node, and an explicit-input preview from the
+transfer binary. `--send --confirm-sweep-id ID` makes one broadcast attempt.
+The command writes a fsynced, append-only audit record before broadcasting. A
+second invocation cannot rebroadcast after an uncertain attempt; inspect the
+recorded transaction or source output and reconcile manually instead. The
+transfer binary's `--input` selector pins the exact UTXO at broadcast time.
+
+After a receipt, verify the transaction on chain and in the shielded payment
+wallet, then run `pool_reconcile.py` after ten confirmations. Start the signer
+only when the ledger is consistent; verify its fresh heartbeat and the public
+status and job routes before miners reconnect. Keep the old signer container and
+restricted backups until the transfer and ledger checks are complete.
+
 ## Miner-1 deployment
 
 Miner-1 uses Podman rather than Docker Compose. Its independent pool container
