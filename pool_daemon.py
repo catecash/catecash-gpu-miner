@@ -12,9 +12,9 @@ import traceback
 from urllib.parse import urlparse
 
 from pool_accounting import PoolLedger
-from pool_payout import send_one
+from pool_payout import PayoutUncertain, send_one
 from pool_reconcile import MAINNET_GENESIS, reconcile
-from pool_sweep import sweep_one
+from pool_sweep import SweepUncertain, sweep_one
 from preflight import rpc
 
 
@@ -47,32 +47,31 @@ def cycle(ledger, args, now=None, broadcast=True):
         if info.get("chain") != "catecash-mainnet" or genesis != MAINNET_GENESIS:
             raise RuntimeError("local node is not Catecash mainnet")
         receipts = []
-    sweeps = ledger.sweeps_to_reconcile()
-    payouts = ledger.payouts_to_reconcile()
-    if any(row[4] == "reserved" for row in sweeps):
-        raise RuntimeError("uncertain sweep needs manual reconciliation")
-    if any(row[3] in {"reserved", "signed"} for row in payouts):
-        raise RuntimeError("uncertain payout needs manual reconciliation")
-    if not sweeps:
+    quarantined = []
+    try:
         sweep = sweep_one(ledger, args.sweep_bin, args.miner_key, args.shielded_address,
                           args.operator_address, args.indexer, send=broadcast)
-    else:
+    except SweepUncertain as error:
+        quarantined.append(str(error))
         sweep = None
     day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
     payments = []
-    if ledger.state_value("last_payout_day") != day and not payouts:
-        payment = send_one(ledger, args.wallet_send, args.wallet_file, args.indexer,
-                           MINIMUM_ATOMS, MAXIMUM_ATOMS, send=broadcast)
-        if payment is None and broadcast and ledger.db.execute(
-                "SELECT 1 FROM sweeps WHERE state='confirmed' LIMIT 1").fetchone():
-            # A newly submitted sweep has no funded balance yet. Keep today's
-            # payout window open until that reward confirms.
-            ledger.set_state_value("last_payout_day", day)
-        elif payment is not None:
-            payments.append(payment)
+    if ledger.state_value("last_payout_day") != day:
+        try:
+            payment = send_one(ledger, args.wallet_send, args.wallet_file, args.indexer,
+                               MINIMUM_ATOMS, MAXIMUM_ATOMS, send=broadcast)
+        except PayoutUncertain as error:
+            quarantined.append(str(error))
+        else:
+            if payment is None and broadcast and not ledger.payouts_to_reconcile() and ledger.db.execute(
+                    "SELECT 1 FROM sweeps WHERE state='confirmed' LIMIT 1").fetchone():
+                ledger.set_state_value("last_payout_day", day)
+            elif payment is not None:
+                payments.append(payment)
     if broadcast:
-        heartbeat(args.heartbeat, int(now))
-    return {"receipts": receipts, "sweep": sweep, "payments": payments}
+        heartbeat(args.heartbeat, int(time.time()))
+    return {"receipts": receipts, "sweep": sweep, "payments": payments,
+            "quarantined": quarantined}
 
 
 def serve(args, pause=time.sleep):

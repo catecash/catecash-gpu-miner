@@ -67,12 +67,24 @@ temporarily before distribution.
 
 ## Operation
 
-`GET /v1/status` must report both `ready: true` and `payouts_enabled: true`
-before miners connect. If the signer heartbeat becomes stale or a reserved
-transaction needs reconciliation, the coordinator refuses new jobs and shares.
-Keep the ledger and wallet recovery material for audit; never delete them to
-resolve an uncertain payment. Use `podman stop catecash-pool` to close new work
-and stop the signer separately if payments must pause.
+`GET /v1/status` reports mining intake and payout execution separately.
+`ready: true` means the node, template, and durable liability ledger can
+accept work. `liabilities_recorded: true` means accepted mainnet shares and
+pool blocks are committed before they are acknowledged or submitted.
+`payouts_enabled: false` means the signer is unavailable or has paused
+execution; the client displays that payouts are delayed while mining intake
+continues. The coordinator closes new work when the node or template cannot
+be validated, the ledger cannot persist liabilities, or a paid source loses
+maturity. An uncertain sweep or payout is quarantined by source and
+recipient: its reservation remains durable and is never retried automatically.
+The signer can select another recorded, mature coinbase by explicit input and
+can pay a different recipient from confirmed, unreserved allocations. Before
+an independent payment, it subtracts every unresolved payment and a fee margin
+from the wallet's confirmed shielded balance. Insufficient liquidity delays
+that payment; it never releases or reuses the uncertain allocation. Keep the
+ledger and wallet recovery material for audit; never delete them to resolve
+an uncertain payment. Use `podman stop catecash-pool` to close new work and
+stop the signer separately if payments must pause.
 
 ### Manually recover an uncertain sweep
 

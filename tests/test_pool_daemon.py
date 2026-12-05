@@ -53,7 +53,7 @@ class DaemonRecoveryTest(unittest.TestCase):
                                     indexer="https://wallet.catecash.com", wallet_send=base / "wallet-send",
                                     wallet_file=base / "wallet.dat", once=False, preview=False)
 
-    def test_reserved_sweep_keeps_gate_closed_without_retrying_payments(self):
+    def test_reserved_sweep_stays_quarantined_while_other_payments_continue(self):
         ledger = PoolLedger(self.args.ledger)
         ledger.db.execute("""INSERT INTO sweeps
             (id,coinbase_txid,output_index,amount_atoms,state,created_at)
@@ -63,16 +63,36 @@ class DaemonRecoveryTest(unittest.TestCase):
         def stop_after_cycle(_seconds):
             raise StopLoop()
         with patch.object(pool_daemon, "reconcile", return_value=[]), \
-             patch.object(pool_daemon, "sweep_one") as sweep, \
-             patch.object(pool_daemon, "send_one") as payout, \
+             patch.object(pool_daemon, "sweep_one", return_value=None) as sweep, \
+             patch.object(pool_daemon, "send_one", return_value={"mode": "submitted"}) as payout, \
              redirect_stderr(io.StringIO()), self.assertRaises(StopLoop):
             pool_daemon.serve(self.args, pause=stop_after_cycle)
-        self.assertFalse(json.loads(self.args.heartbeat.read_text())["payouts_available"])
+        self.assertTrue(json.loads(self.args.heartbeat.read_text())["payouts_available"])
         ledger = PoolLedger(self.args.ledger)
         self.assertEqual(ledger.sweeps_to_reconcile()[0][4], "reserved")
         ledger.db.close()
-        sweep.assert_not_called()
-        payout.assert_not_called()
+        sweep.assert_called_once()
+        payout.assert_called_once()
+
+    def test_new_uncertain_sweep_does_not_stop_independent_payout(self):
+        ledger = PoolLedger(self.args.ledger)
+        with patch.object(pool_daemon, "reconcile", return_value=[]), \
+             patch.object(pool_daemon, "sweep_one", side_effect=pool_daemon.SweepUncertain("one source quarantined")), \
+             patch.object(pool_daemon, "send_one", return_value={"mode": "submitted"}) as payout:
+            result = pool_daemon.cycle(ledger, self.args, now=int(time.time()))
+        self.assertEqual(result["quarantined"], ["one source quarantined"])
+        self.assertEqual(result["payments"], [{"mode": "submitted"}])
+        self.assertTrue(json.loads(self.args.heartbeat.read_text())["payouts_available"])
+        payout.assert_called_once()
+
+    def test_uncertain_payout_keeps_work_gate_available_for_other_sources(self):
+        ledger = PoolLedger(self.args.ledger)
+        with patch.object(pool_daemon, "reconcile", return_value=[]), \
+             patch.object(pool_daemon, "sweep_one", return_value=None), \
+             patch.object(pool_daemon, "send_one", side_effect=pool_daemon.PayoutUncertain("one recipient quarantined")):
+            result = pool_daemon.cycle(ledger, self.args, now=int(time.time()))
+        self.assertEqual(result["quarantined"], ["one recipient quarantined"])
+        self.assertTrue(json.loads(self.args.heartbeat.read_text())["payouts_available"])
 
     def test_transient_failure_closes_gate_then_recovers_on_success(self):
         observed = []

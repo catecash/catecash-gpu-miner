@@ -20,6 +20,7 @@ TEMPLATE = template()
 
 class Handler(BaseHTTPRequestHandler):
     shares = set()
+    payouts_paused = False
 
     def log_message(self, *_args):
         pass
@@ -35,14 +36,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         route = urlparse(self.path)
         if route.path == "/v1/status":
-            return self.reply({"protocol": "catecash-pool/1", "network": "catecash-devnet", "ready": True})
+            return self.reply({"protocol": "catecash-pool/1", "network": "catecash-devnet",
+                               "ready": True, "payouts_enabled": not type(self).payouts_paused,
+                               "liabilities_recorded": True})
         assert route.path == "/v1/job"
         params = parse_qs(route.query)
         assert params == {"address": [ADDRESS], "worker": ["test-mac"], "plan": ["proportional"]}, params
         return self.reply({
             "network": "catecash-devnet", "plan": "proportional", "job_id": "a1b2c3d4", "height": 7727,
             "header": header_prefix(TEMPLATE).hex(), "nonce_prefix": "12345678",
-            "share_target": "ff" * 32,
+            "share_target": "ff" * 32, "payouts_enabled": not type(self).payouts_paused,
         })
 
     def do_POST(self):
@@ -79,6 +82,11 @@ def main():
         checked = subprocess.run(base + ["--check"], cwd=ROOT, text=True, capture_output=True, timeout=10)
         assert checked.returncode == 0, checked.stdout + checked.stderr
         assert "Pool ready" in checked.stdout
+        Handler.payouts_paused = True
+        delayed = subprocess.run(base + ["--check"], cwd=ROOT, text=True, capture_output=True, timeout=10)
+        assert delayed.returncode == 0, delayed.stdout + delayed.stderr
+        assert "Payout execution is paused" in delayed.stdout
+        Handler.payouts_paused = False
         mined = subprocess.run(base + ["--max-shares", "1"], cwd=ROOT, text=True, capture_output=True, timeout=30)
         assert mined.returncode == 0, mined.stdout + mined.stderr
         assert "Accepted share 1" in mined.stdout, mined.stdout

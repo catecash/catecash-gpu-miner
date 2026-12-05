@@ -16,6 +16,10 @@ INPUT = re.compile(r"^([0-9a-fA-F]{64}):(\d+)$")
 TXID = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
+class SweepUncertain(RuntimeError):
+    """One source is quarantined until its broadcast is reconciled."""
+
+
 def fields(stdout):
     pairs = [line.split(": ", 1) for line in stdout.splitlines() if ": " in line]
     return {key: value for key, value in pairs}
@@ -36,10 +40,13 @@ def atoms(value):
 
 def sweep_one(ledger, sweep_bin, key_file, recipient, operator_address, indexer,
               send=False, run_command=subprocess.run):
-    if ledger.sweeps_to_reconcile():
-        raise RuntimeError("earlier sweep needs chain reconciliation")
+    source = ledger.next_unswept_reward()
+    if source is None:
+        return None
+    _, height, coinbase_txid, reward_atoms = source
+    wire_input = bytes.fromhex(coinbase_txid)[::-1].hex() + ":0"
     command = [str(sweep_bin), "--network", "mainnet", "--key-file", str(key_file),
-               "--to", recipient, "--indexer", indexer]
+               "--to", recipient, "--indexer", indexer, "--input", wire_input]
     preview = run_command(command, capture_output=True, text=True, timeout=300)
     if preview.returncode:
         if "no mature mining reward is available" in preview.stderr:
@@ -49,25 +56,33 @@ def sweep_one(ledger, sweep_bin, key_file, recipient, operator_address, indexer,
     match = INPUT.fullmatch(values.get("input", ""))
     if (values.get("network") != "catecash-mainnet" or values.get("miner") != operator_address
             or values.get("recipient") != recipient or values.get("mode") != "preview"
-            or match is None):
+            or match is None or values.get("input", "").lower() != wire_input
+            or int(values.get("reward height", "-1")) != height):
         raise ValueError("sweep preview does not match the pool")
-    reward_atoms = atoms(values.get("amount", "")) + atoms(values.get("fee", ""))
-    # The transfer utility prints the indexer's raw UTXO txid bytes. Zebra's
-    # block template, RPC, and ledger use the reversed display order.
-    coinbase_txid = bytes.fromhex(match.group(1))[::-1].hex()
-    output_index = int(match.group(2))
+    if atoms(values.get("amount", "")) + atoms(values.get("fee", "")) != reward_atoms:
+        raise ValueError("sweep preview amount does not match the recorded reward")
+    output_index = 0
     if not send:
         return {"coinbase_txid": coinbase_txid, "output_index": output_index,
                 "reward_atoms": reward_atoms, "mode": "preview"}
     sweep_id = ledger.reserve_sweep(coinbase_txid, output_index, reward_atoms)
-    broadcast = run_command(command + ["--send"], capture_output=True, text=True, timeout=300)
+    try:
+        broadcast = run_command(command + ["--send"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SweepUncertain(f"sweep {sweep_id} needs reconciliation") from error
     if broadcast.returncode:
-        raise RuntimeError(f"sweep {sweep_id} needs reconciliation: sender exited {broadcast.returncode}")
+        raise SweepUncertain(f"sweep {sweep_id} needs reconciliation: sender exited {broadcast.returncode}")
     sent = fields(broadcast.stdout)
-    if (sent.get("input", "").lower() != values["input"].lower()
-            or sent.get("recipient") != recipient or sent.get("miner") != operator_address
-            or sent.get("mode") != "broadcast" or not TXID.fullmatch(sent.get("txid", ""))):
-        raise RuntimeError(f"sweep {sweep_id} needs reconciliation: broadcast receipt mismatch")
+    try:
+        valid = (sent.get("input", "").lower() == wire_input
+                 and sent.get("recipient") == recipient and sent.get("miner") == operator_address
+                 and sent.get("mode") == "broadcast" and TXID.fullmatch(sent.get("txid", ""))
+                 and int(sent.get("reward height", "-1")) == height
+                 and atoms(sent.get("amount", "")) + atoms(sent.get("fee", "")) == reward_atoms)
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise SweepUncertain(f"sweep {sweep_id} needs reconciliation: broadcast receipt mismatch")
     ledger.mark_sweep_submitted(sweep_id, sent["txid"])
     return {"id": sweep_id, "coinbase_txid": coinbase_txid,
             "txid": sent["txid"].lower(), "mode": "submitted"}

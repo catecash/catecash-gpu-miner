@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -90,25 +91,50 @@ class Pool:
             if self.paid_public:
                 self.refresh()
             self.reconcile(int(info["blocks"]))
-            paying = self.paid_public and self.signer_is_ready()
+            intake = self.development or self.paid_public and self.accounting_is_safe()
+            paying = self.paid_public and intake and self.signer_is_ready()
             return {"protocol": "catecash-pool/1", "network": self.network,
-                    "ready": self.development or paying, "height": info["blocks"],
-                    "payouts_enabled": paying, "operator_fee_bps": self.operator_fee_bps,
+                    "ready": intake, "height": info["blocks"],
+                    "payouts_enabled": paying, "liabilities_recorded": intake and self.paid_public,
+                    "operator_fee_bps": self.operator_fee_bps,
                     "plans": sorted(PLANS),
-                    "warning": None if paying else "Pool payouts are not available"}
-        except (OSError, ValueError, KeyError, RuntimeError):
+                    "warning": None if paying else ("Payout execution paused; accepted shares and block allocations are recorded"
+                                                    if intake else "Pool accounting is unavailable")}
+        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
             return {"protocol": "catecash-pool/1", "network": self.network,
-                    "ready": False, "payouts_enabled": False, "plans": sorted(PLANS)}
+                    "ready": False, "payouts_enabled": False, "liabilities_recorded": False,
+                    "plans": sorted(PLANS)}
+
+    def accounting_is_safe(self):
+        return (not self.ledger.db.execute("""
+                    SELECT 1 FROM payout_sources ps JOIN blocks b ON b.hash=ps.block_hash
+                    WHERE b.state!='mature' LIMIT 1
+                """).fetchone()
+                and not self.ledger.db.execute("""
+                    SELECT 1 FROM sweeps s JOIN block_coinbases c ON c.coinbase_txid=s.coinbase_txid
+                    JOIN blocks b ON b.hash=c.block_hash
+                    WHERE b.state!='mature' LIMIT 1
+                """).fetchone())
 
     def signer_is_ready(self):
         if self.signer_heartbeat is None:
             return False
-        health = json.loads(self.signer_heartbeat.read_text(encoding="utf-8"))
+        try:
+            health = json.loads(self.signer_heartbeat.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
         checked_at = health.get("checked_at")
         return (health.get("payouts_available") is True and isinstance(checked_at, int)
-                and 0 <= time.time() - checked_at <= 900
-                and not any(row[4] == "reserved" for row in self.ledger.sweeps_to_reconcile())
-                and not any(row[3] in {"reserved", "signed"} for row in self.ledger.payouts_to_reconcile()))
+                and 0 <= time.time() - checked_at <= 900)
+
+    def intake_is_ready(self):
+        if self.development:
+            return True
+        if not self.paid_public:
+            return False
+        info = self.check_node()
+        self.reconcile(int(info["blocks"]))
+        return self.accounting_is_safe()
 
     def reconcile(self, tip_height):
         with self.lock:
@@ -123,8 +149,8 @@ class Pool:
             self.reconciled_at = time.monotonic()
 
     def job(self, address, worker, plan):
-        if not (self.development or self.paid_public and self.signer_is_ready()):
-            raise RuntimeError("pool is closed until payout accounting is enabled")
+        if not self.intake_is_ready():
+            raise RuntimeError("pool cannot safely record mining liabilities")
         payout_script(address, self.network)
         if not WORKER.fullmatch(worker):
             raise ValueError("invalid worker name")
@@ -136,7 +162,7 @@ class Pool:
             self.jobs = {key: value for key, value in self.jobs.items() if now - value["created"] < 60}
             for existing in self.jobs.values():
                 if existing["address"] == address and existing["worker"] == worker and existing["plan"] == plan and existing["template"] is template:
-                    return existing["public"]
+                    return {**existing["public"], "payouts_enabled": self.paid_public and self.signer_is_ready()}
             prefixes = {item["prefix"] for item in self.jobs.values()}
             prefix = secrets.token_bytes(4)
             while prefix in prefixes:
@@ -147,11 +173,11 @@ class Pool:
                       "nonce_prefix": prefix.hex(), "share_target": SHARE_TARGET.to_bytes(32, "big").hex()}
             self.jobs[job_id] = {"address": address, "worker": worker, "plan": plan, "prefix": prefix,
                                  "template": template, "public": public, "created": now}
-            return public
+            return {**public, "payouts_enabled": self.paid_public and self.signer_is_ready()}
 
     def share(self, payload):
-        if not (self.development or self.paid_public and self.signer_is_ready()):
-            raise RuntimeError("pool is closed until payout accounting is enabled")
+        if not self.intake_is_ready():
+            raise RuntimeError("pool cannot safely record mining liabilities")
         if not isinstance(payload, dict):
             raise ValueError("share must be a JSON object")
         job_id = payload.get("job_id")
@@ -187,13 +213,17 @@ class Pool:
                 block = solved_block(template, nonce, solution)
                 proposal = self._rpc("getblocktemplate", [{"mode": "proposal", "data": block.hex()}])
                 if proposal is None:
+                    # Persist allocations before submitting the block. A node
+                    # timeout after submission then leaves an auditable pending
+                    # block instead of an unrecorded payment obligation.
+                    self.ledger.record_block(block_hash, job["plan"], template["height"],
+                                             coinbase_reward_atoms(template["coinbasetxn"]["data"]),
+                                             operator_fee_bps=self.operator_fee_bps,
+                                             coinbase_txid=template["coinbasetxn"]["hash"])
                     outcome = self._rpc("submitblock", [block.hex()])
-                    if outcome is None:
-                        self.ledger.record_block(block_hash, job["plan"], template["height"],
-                                                 coinbase_reward_atoms(template["coinbasetxn"]["data"]),
-                                                 operator_fee_bps=self.operator_fee_bps,
-                                                 coinbase_txid=template["coinbasetxn"]["hash"])
-                        self.reconciled_at = 0.0
+                    if outcome is not None:
+                        self.ledger.reconcile_block(block_hash, "rejected", 0)
+                    self.reconciled_at = 0.0
                     self.template_at = 0.0
             return {"accepted": True, "payouts_enabled": self.paid_public and self.signer_is_ready()}
 
@@ -222,6 +252,8 @@ def handler_for(pool):
             try:
                 address, worker, plan = query["address"][0], query["worker"][0], query["plan"][0]
                 return self.send_json(200, pool.job(address, worker, plan))
+            except sqlite3.Error:
+                return self.send_json(503, {"error": "pool accounting is unavailable"})
             except (KeyError, IndexError, ValueError, RuntimeError, OSError) as error:
                 return self.send_json(400, {"error": str(error)})
 
@@ -233,6 +265,8 @@ def handler_for(pool):
                 if not 0 < length <= 4096:
                     raise ValueError("invalid share length")
                 return self.send_json(200, pool.share(json.loads(self.rfile.read(length))))
+            except sqlite3.Error:
+                return self.send_json(503, {"error": "pool accounting is unavailable"})
             except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
                 return self.send_json(400, {"error": str(error)})
     return Handler

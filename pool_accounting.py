@@ -51,6 +51,7 @@ class PoolLedger:
     def __init__(self, path):
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS shares (
@@ -188,6 +189,23 @@ class PoolLedger:
         return [address for address in addresses
                 if self.available_atoms(address, funded_only=funded_only) >= minimum_atoms]
 
+    def unsettled_payout_addresses(self):
+        return {row[0] for row in self.db.execute(
+            "SELECT DISTINCT address FROM payouts WHERE state!='confirmed'")}
+
+    def unsettled_payout_atoms(self):
+        return self.db.execute(
+            "SELECT COALESCE(SUM(amount_atoms),0) FROM payouts WHERE state!='confirmed'").fetchone()[0]
+
+    def next_unswept_reward(self):
+        return self.db.execute("""
+            SELECT b.hash,b.height,c.coinbase_txid,b.reward_atoms
+            FROM blocks b JOIN block_coinbases c ON c.block_hash=b.hash
+            LEFT JOIN sweeps s ON s.coinbase_txid=c.coinbase_txid
+            WHERE b.state='mature' AND s.id IS NULL
+            ORDER BY b.height,b.hash LIMIT 1
+        """).fetchone()
+
     def reserve_payout(self, address, minimum_atoms, maximum_atoms=None, funded_only=False):
         """Durably reserve mature rewards before a separate signer is invoked.
 
@@ -203,8 +221,9 @@ class PoolLedger:
                 WHERE b.state!='mature' LIMIT 1
             """).fetchone():
                 raise RuntimeError("a paid or reserved block lost maturity; audit required")
-            if self.db.execute("SELECT 1 FROM payouts WHERE state IN ('reserved','signed') LIMIT 1").fetchone():
-                raise RuntimeError("an earlier payout requires reconciliation")
+            if self.db.execute("SELECT 1 FROM payouts WHERE address=? AND state!='confirmed' LIMIT 1",
+                               (address,)).fetchone():
+                raise RuntimeError("an earlier payout to this address requires reconciliation")
             funded_join = """JOIN block_coinbases c ON c.block_hash=a.block_hash
                 JOIN sweeps s ON s.coinbase_txid=c.coinbase_txid AND s.state='confirmed'""" if funded_only else ""
             rows = self.db.execute(f"""
@@ -269,8 +288,9 @@ class PoolLedger:
             raise ValueError("invalid sweep input")
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            if self.db.execute("SELECT 1 FROM sweeps WHERE state='reserved' LIMIT 1").fetchone():
-                raise RuntimeError("an earlier sweep requires reconciliation")
+            if self.db.execute("SELECT 1 FROM sweeps WHERE coinbase_txid=? AND output_index=?",
+                               (coinbase_txid.lower(), output_index)).fetchone():
+                raise RuntimeError("this reward already has a sweep reservation")
             row = self.db.execute("""
                 SELECT b.reward_atoms FROM block_coinbases c JOIN blocks b ON b.hash=c.block_hash
                 WHERE c.coinbase_txid=? AND b.state='mature'

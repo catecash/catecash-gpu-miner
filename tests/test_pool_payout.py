@@ -32,6 +32,12 @@ class PoolPayoutTest(unittest.TestCase):
                         "https://wallet.catecash.com:443", 100_000_000, 200_000_000,
                         send=send, run_command=run_command)
 
+    def balance_preview(self, command, atoms):
+        address = command[command.index("--to") + 1]
+        output = (f"network: catecash-mainnet\nrecipient: {address}\nmode: preview\n"
+                  f"confirmed Ironwood balance: Some(Zatoshis({atoms}))\n")
+        return subprocess.CompletedProcess(command, 0, output, "")
+
     def test_preview_does_not_reserve(self):
         result = self.send(lambda *args, **kwargs: self.fail("sender ran"), send=False)
         self.assertEqual(result["amount_atoms"], 200_000_000)
@@ -40,29 +46,74 @@ class PoolPayoutTest(unittest.TestCase):
     def test_success_retains_receipt_and_prevents_repeat(self):
         working_paths = []
         def sender(command, **kwargs):
-            self.assertEqual(command[command.index("--amount") + 1], "2.00000000")
+            amount = command[command.index("--amount") + 1]
             working = Path(command[command.index("--key-file") + 1])
             self.assertEqual(working.read_bytes(), self.wallet_file.read_bytes())
             self.assertNotEqual(working, self.wallet_file)
             working_paths.append(working)
+            if "--send" not in command:
+                self.assertEqual(amount, "1.00000000")
+                return self.balance_preview(command, 300_000_000)
+            self.assertEqual(amount, "2.00000000")
             return subprocess.CompletedProcess(command, 0, "txid: " + "b" * 64 + "\n", "")
         result = self.send(sender)
         self.assertFalse(working_paths[0].exists())
         self.assertEqual(result["txid"], "b" * 64)
         self.assertEqual(self.ledger.available_atoms("A"), 0)
         self.assertEqual(self.ledger.payouts_to_reconcile()[0][3], "submitted")
-        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
-            self.send(sender)
+        self.assertIsNone(self.send(sender))
 
     def test_uncertain_send_stays_reserved(self):
         def sender(command, **kwargs):
+            if "--send" not in command:
+                return self.balance_preview(command, 300_000_000)
             return subprocess.CompletedProcess(command, 1, "", "timeout")
         with self.assertRaisesRegex(RuntimeError, "needs reconciliation"):
             self.send(sender)
         self.assertEqual(self.ledger.payouts_to_reconcile()[0][3], "reserved")
         self.assertEqual(self.ledger.available_atoms("A"), 0)
-        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
-            self.send(sender)
+        self.assertIsNone(self.send(sender))
+
+    def test_uncertain_address_is_quarantined_but_other_funded_address_can_be_paid(self):
+        self.ledger.add_share("pplns", "B", "mac", "job2", b"n2", b"solution", 11)
+        self.ledger.record_block("d" * 64, "pplns", 11, 200_000_000,
+                                 coinbase_txid="e" * 64)
+        self.ledger.reconcile_block("d" * 64, "d" * 64, 240)
+        other_sweep = self.ledger.reserve_sweep("e" * 64, 0, 200_000_000)
+        self.ledger.mark_sweep_submitted(other_sweep, "f" * 64)
+        self.ledger.mark_sweep_confirmed(other_sweep)
+        def uncertain(command, **kwargs):
+            if "--send" not in command:
+                return self.balance_preview(command, 600_000_000)
+            return subprocess.CompletedProcess(command, 1, "", "timeout")
+        with self.assertRaisesRegex(RuntimeError, "needs reconciliation"):
+            self.send(uncertain)
+        self.assertEqual(self.ledger.unsettled_payout_addresses(), {"A"})
+        def other(command, **kwargs):
+            if "--send" not in command:
+                return self.balance_preview(command, 600_000_000)
+            self.assertEqual(command[command.index("--to") + 1], "B")
+            return subprocess.CompletedProcess(command, 0, "txid: " + "1" * 64 + "\n", "")
+        paid = self.send(other)
+        self.assertEqual(paid["address"], "B")
+        self.assertEqual(self.ledger.available_atoms("A"), 0)
+        self.assertEqual(self.ledger.available_atoms("B"), 0)
+
+    def test_uncertain_payout_reserves_wallet_liquidity_for_other_address(self):
+        self.ledger.add_share("pplns", "B", "mac", "job2", b"n2", b"solution", 11)
+        self.ledger.record_block("d" * 64, "pplns", 11, 200_000_000,
+                                 coinbase_txid="e" * 64)
+        self.ledger.reconcile_block("d" * 64, "d" * 64, 240)
+        other_sweep = self.ledger.reserve_sweep("e" * 64, 0, 200_000_000)
+        self.ledger.mark_sweep_submitted(other_sweep, "f" * 64)
+        self.ledger.mark_sweep_confirmed(other_sweep)
+        pending = self.ledger.reserve_payout("A", 100_000_000, funded_only=True)
+        def low_balance(command, **kwargs):
+            self.assertNotIn("--send", command)
+            return self.balance_preview(command, 300_000_000)
+        self.assertIsNone(self.send(low_balance))
+        self.assertEqual(self.ledger.unsettled_payout_addresses(), {"A"})
+        self.assertEqual(self.ledger.available_atoms("B"), 200_000_000)
 
     def test_unswept_mature_block_is_not_payable(self):
         self.ledger.add_share("pplns", "B", "mac", "job2", b"n2", b"solution", 11)

@@ -86,13 +86,14 @@ class PoolAccountingTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "reconciliation"):
             reopened.reserve_payout("A", 20)
         reopened.mark_payout_submitted(payout["id"])
-        self.assertEqual(reopened.reserve_payout("A", 50), None)
+        with self.assertRaisesRegex(RuntimeError, "this address"):
+            reopened.reserve_payout("A", 50)
+        reopened.mark_payout_confirmed(payout["id"])
         next_payout = reopened.reserve_payout("A", 20)
         self.assertEqual(next_payout["amount_atoms"], 40)
         self.assertEqual(reopened.available_atoms("A"), 0)
         reopened.mark_payout_signed(next_payout["id"], "c" * 64)
         reopened.mark_payout_submitted(next_payout["id"])
-        reopened.mark_payout_confirmed(payout["id"])
         self.assertEqual(reopened.available_atoms("A"), 0)
 
     def test_reorg_after_reservation_stops_new_payouts(self):
@@ -117,7 +118,7 @@ class PoolAccountingTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "mature"):
             self.ledger.reserve_sweep("c" * 64, 0, 100)
         sweep_id = self.ledger.reserve_sweep("b" * 64, 0, 100)
-        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
+        with self.assertRaisesRegex(RuntimeError, "already has a sweep"):
             self.ledger.reserve_sweep("b" * 64, 0, 100)
         self.ledger.mark_sweep_submitted(sweep_id, "c" * 64)
         self.ledger.mark_sweep_confirmed(sweep_id)

@@ -14,7 +14,13 @@ from pool_accounting import PoolLedger
 
 
 TXID = re.compile(r"^txid: ([0-9a-fA-F]{64})$")
+IRONWOOD_BALANCE = re.compile(r"^confirmed Ironwood balance: Some\(Zatoshis\((\d+)\)\)$")
 ATOMS_PER_CATE = 100_000_000
+PAYOUT_FEE_RESERVE = ATOMS_PER_CATE
+
+
+class PayoutUncertain(RuntimeError):
+    """One recipient's allocated funds must remain reserved until reconciliation."""
 
 
 def cate_amount(atoms):
@@ -24,11 +30,35 @@ def cate_amount(atoms):
     return f"{whole}.{fraction:08d}"
 
 
+def confirmed_ironwood_atoms(wallet_send, wallet_file, indexer, address,
+                             run_command=subprocess.run):
+    # Preview a payment against a disposable wallet copy. The live recovery
+    # wallet remains read-only, and no transaction is constructed or broadcast.
+    with tempfile.TemporaryDirectory(prefix="catecash-balance-", dir="/tmp") as temporary:
+        working_wallet = Path(temporary) / "wallet.dat"
+        shutil.copyfile(wallet_file, working_wallet)
+        os.chmod(working_wallet, 0o600)
+        result = run_command([str(wallet_send), "--network", "mainnet", "--key-file",
+                              str(working_wallet), "--to", address, "--amount", "1.00000000",
+                              "--indexer", indexer], capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        raise RuntimeError("payment wallet balance preflight failed")
+    values = dict(line.split(": ", 1) for line in result.stdout.splitlines() if ": " in line)
+    if (values.get("network") != "catecash-mainnet" or values.get("recipient") != address
+            or values.get("mode") != "preview"):
+        raise RuntimeError("payment wallet balance preflight identity mismatch")
+    matches = [match.group(1) for line in result.stdout.splitlines()
+               if (match := IRONWOOD_BALANCE.fullmatch(line))]
+    if len(matches) != 1:
+        raise RuntimeError("payment wallet did not return one confirmed Ironwood balance")
+    return int(matches[0])
+
+
 def send_one(ledger, wallet_send, wallet_file, indexer, minimum_atoms, maximum_atoms,
              send=False, run_command=subprocess.run):
-    if ledger.payouts_to_reconcile():
-        raise RuntimeError("earlier payout needs chain reconciliation")
-    addresses = ledger.eligible_addresses(minimum_atoms, funded_only=True)
+    blocked = ledger.unsettled_payout_addresses()
+    addresses = [address for address in ledger.eligible_addresses(minimum_atoms, funded_only=True)
+                 if address not in blocked]
     if not addresses:
         return None
     address = addresses[0]
@@ -37,7 +67,18 @@ def send_one(ledger, wallet_send, wallet_file, indexer, minimum_atoms, maximum_a
         return None
     if not send:
         return {"address": address, "amount_atoms": amount, "mode": "preview"}
-    payout = ledger.reserve_payout(address, minimum_atoms, maximum_atoms, funded_only=True)
+    confirmed_balance = confirmed_ironwood_atoms(wallet_send, wallet_file, indexer, address,
+                                                 run_command)
+    pending = ledger.unsettled_payout_atoms()
+    pending_count = len(ledger.payouts_to_reconcile())
+    # A pending payment may already have spent wallet notes even if its ledger
+    # state is uncertain. Subtract every unresolved amount again; this can
+    # temporarily understate liquidity, never overstate it.
+    safe_budget = confirmed_balance - pending - (pending_count + 1) * PAYOUT_FEE_RESERVE
+    amount = min(amount, safe_budget)
+    if amount < minimum_atoms:
+        return None
+    payout = ledger.reserve_payout(address, minimum_atoms, amount, funded_only=True)
     if payout is None:
         return None
     # A failed or uncertain subprocess leaves the reservation in place. Never
@@ -52,13 +93,16 @@ def send_one(ledger, wallet_send, wallet_file, indexer, minimum_atoms, maximum_a
         os.chmod(working_wallet, 0o600)
         command = [str(wallet_send), "--network", "mainnet", "--key-file", str(working_wallet),
                    "--to", address, "--amount", cate_amount(payout["amount_atoms"]), "--indexer", indexer]
-        result = run_command(command + ["--send"], capture_output=True, text=True, timeout=300)
+        try:
+            result = run_command(command + ["--send"], capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PayoutUncertain(f"payout {payout['id']} needs reconciliation") from error
     if result.returncode:
-        raise RuntimeError(f"payout {payout['id']} needs reconciliation: wallet sender exited {result.returncode}")
+        raise PayoutUncertain(f"payout {payout['id']} needs reconciliation: wallet sender exited {result.returncode}")
     txids = [match.group(1).lower() for line in result.stdout.splitlines()
              if (match := TXID.fullmatch(line))]
     if len(txids) != 1 or "shield txid:" in result.stdout:
-        raise RuntimeError(f"payout {payout['id']} needs reconciliation: sender returned no single payment receipt")
+        raise PayoutUncertain(f"payout {payout['id']} needs reconciliation: sender returned no single payment receipt")
     ledger.mark_payout_signed(payout["id"], txids[0])
     ledger.mark_payout_submitted(payout["id"])
     return {**payout, "txid": txids[0], "mode": "submitted"}

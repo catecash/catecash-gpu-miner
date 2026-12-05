@@ -63,10 +63,12 @@ def check(args):
         raise ValueError("pool protocol or network does not match")
     local_development = (args.allow_unpaid_development and args.network != "catecash-mainnet"
                          and urlparse(args.pool_url).hostname in {"localhost", "127.0.0.1", "::1"})
-    if status.get("payouts_enabled") is False and not local_development:
-        raise RuntimeError("pool has not enabled miner payouts")
     if status.get("ready") is not True:
         raise RuntimeError("pool is not ready to issue work")
+    if status.get("payouts_enabled") is False and not local_development:
+        if status.get("liabilities_recorded") is not True:
+            raise RuntimeError("pool has not enabled miner payouts or durable liability accounting")
+        print("Payout execution is paused; the pool is recording shares and block allocations for later payment", flush=True)
     query = urlencode({"address": args.payout_address, "worker": args.worker, "plan": args.plan})
     job = pool_request(args.pool_url, "/v1/job?" + query)
     validate_job(job, args.network, args.plan)
@@ -94,6 +96,7 @@ def run(args):
         current_id = None
         next_poll = 0.0
         accepted = 0
+        payout_paused = job.get("payouts_enabled") is False
         print(f"Mining with pool on GPU device {args.device} at {args.intensity}% duty cycle", flush=True)
         while True:
             if proc.poll() is not None:
@@ -102,6 +105,11 @@ def run(args):
                 if current_id is not None:
                     query = urlencode({"address": args.payout_address, "worker": args.worker, "plan": args.plan})
                     job = pool_request(args.pool_url, "/v1/job?" + query)
+                now_paused = job.get("payouts_enabled") is False
+                if now_paused != payout_paused:
+                    print("Payout execution paused; accepted shares remain recorded" if now_paused
+                          else "Payout execution resumed", flush=True)
+                    payout_paused = now_paused
                 header, prefix, target = validate_job(job, args.network, args.plan)
                 if job["job_id"] != current_id:
                     # The solver accepts a little-endian target and appends its own nonce suffix.

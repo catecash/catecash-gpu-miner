@@ -30,10 +30,6 @@ def reservation(ledger_path, sweep_id, coinbase_txid, output_index, amount_atoms
             return {"already_submitted": row[4]}
         if row[3] != "reserved" or row[4] is not None or row[7] != "mature" or row[8] != amount_atoms:
             raise RuntimeError("reservation is not an unsent mature reward")
-        if db.execute("SELECT 1 FROM sweeps WHERE state='reserved' AND id!=?", (sweep_id,)).fetchone():
-            raise RuntimeError("another sweep is reserved")
-        if db.execute("SELECT 1 FROM payouts WHERE state IN ('reserved','signed')").fetchone():
-            raise RuntimeError("an uncertain payout needs reconciliation")
         if db.execute("SELECT 1 FROM payout_sources WHERE block_hash=?", (row[5],)).fetchone():
             raise RuntimeError("source reward has an existing payout reservation")
         return {"block_hash": row[5], "height": row[6]}
