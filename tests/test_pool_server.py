@@ -64,6 +64,13 @@ class PoolGateTest(unittest.TestCase):
     def test_paid_mode_requires_recent_signer_heartbeat(self):
         pool = self.make_pool(paid_public=True)
         self.assertTrue(pool.status()["payouts_enabled"])
+        pool.signer_heartbeat.write_text(json.dumps({"checked_at": int(time.time()),
+                                                     "payouts_available": False}))
+        self.assertFalse(pool.status()["payouts_enabled"])
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            pool.job(ADDRESS, "mac", "proportional")
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            pool.share({})
         pool.signer_heartbeat.write_text(json.dumps({"checked_at": 1, "payouts_available": True}))
         self.assertFalse(pool.status()["payouts_enabled"])
         with self.assertRaisesRegex(RuntimeError, "closed"):

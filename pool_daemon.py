@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import time
+import traceback
 from urllib.parse import urlparse
 
 from pool_accounting import PoolLedger
@@ -22,12 +23,12 @@ MINIMUM_ATOMS = 100_000_000
 MAXIMUM_ATOMS = 500_000_000_000
 
 
-def heartbeat(path, now):
+def heartbeat(path, now, payouts_available=True):
     temporary = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
     try:
         with temporary.open("x", encoding="utf-8") as output:
             os.chmod(temporary, 0o600)
-            json.dump({"checked_at": now, "payouts_available": True}, output)
+            json.dump({"checked_at": now, "payouts_available": payouts_available}, output)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
@@ -74,6 +75,31 @@ def cycle(ledger, args, now=None, broadcast=True):
     return {"receipts": receipts, "sweep": sweep, "payments": payments}
 
 
+def serve(args, pause=time.sleep):
+    while True:
+        try:
+            ledger = PoolLedger(args.ledger)
+            try:
+                result = cycle(ledger, args, broadcast=not args.preview)
+            finally:
+                ledger.db.close()
+        except Exception:
+            if args.once or args.preview:
+                raise
+            # A failed cycle must close new pool work immediately. Keep any
+            # reservation intact: only manual reconciliation can release it.
+            try:
+                heartbeat(args.heartbeat, int(time.time()), payouts_available=False)
+            except OSError:
+                traceback.print_exc()
+            traceback.print_exc()
+        else:
+            print(result, flush=True)
+        if args.once or args.preview:
+            return
+        pause(INTERVAL_SECONDS)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path, required=True)
@@ -96,16 +122,7 @@ def main():
         parser.error("indexer must be HTTPS")
     if not args.miner_key.is_file() or not args.wallet_file.is_file():
         parser.error("signer key or wallet file is missing")
-    while True:
-        ledger = PoolLedger(args.ledger)
-        try:
-            result = cycle(ledger, args, broadcast=not args.preview)
-            print(result, flush=True)
-        finally:
-            ledger.db.close()
-        if args.once or args.preview:
-            break
-        time.sleep(INTERVAL_SECONDS)
+    serve(args)
 
 
 if __name__ == "__main__":
