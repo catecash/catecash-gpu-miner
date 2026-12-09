@@ -20,13 +20,14 @@ from template_work import payout_script
 
 SOLUTION = re.compile(r"^sol: ([0-9a-f]{1,32}) ([0-9a-f]{8}) ([0-9a-f]{56}) (fd4005[0-9a-f]{2688})$")
 WORKER = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+POOL_REQUEST_TIMEOUT_SECONDS = 30
 
 
 def pool_request(base, path, payload=None):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     request = Request(base + path, data=data, headers={"Content-Type": "application/json"} if data else {})
     try:
-        with urlopen(request, timeout=10) as response:
+        with urlopen(request, timeout=POOL_REQUEST_TIMEOUT_SECONDS) as response:
             if response.status != 200:
                 raise RuntimeError(f"pool returned HTTP {response.status}")
             result = json.load(response)
