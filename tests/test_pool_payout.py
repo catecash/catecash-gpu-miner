@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pool_accounting import PoolLedger
-from pool_payout import send_one
+from pool_payout import confirmed_ironwood_atoms, send_one
 
 
 class PoolPayoutTest(unittest.TestCase):
@@ -42,6 +42,37 @@ class PoolPayoutTest(unittest.TestCase):
         result = self.send(lambda *args, **kwargs: self.fail("sender ran"), send=False)
         self.assertEqual(result["amount_atoms"], 200_000_000)
         self.assertEqual(self.ledger.available_atoms("A"), 200_000_000)
+
+    def test_balance_preflight_persists_synced_state_after_valid_preview(self):
+        state = self.wallet_file.parent / "state" / "wallet.dat"
+        state.parent.mkdir(mode=0o700)
+        def sender(command, **kwargs):
+            working = Path(command[command.index("--key-file") + 1])
+            self.assertEqual(working.read_bytes(), b"fake recovery wallet")
+            working.write_bytes(b"synced wallet")
+            return self.balance_preview(command, 300_000_000)
+        amount = confirmed_ironwood_atoms(Path("/bin/wallet-send"), self.wallet_file,
+                                           "https://wallet.catecash.com:443", "A",
+                                           run_command=sender, wallet_state=state)
+        self.assertEqual(amount, 300_000_000)
+        self.assertEqual(state.read_bytes(), b"synced wallet")
+        self.assertEqual(self.wallet_file.read_bytes(), b"fake recovery wallet")
+        self.assertEqual(state.stat().st_mode & 0o777, 0o600)
+
+    def test_balance_preflight_rejects_invalid_preview_without_promotion(self):
+        state = self.wallet_file.parent / "state" / "wallet.dat"
+        state.parent.mkdir(mode=0o700)
+        state.write_bytes(b"prior synced state")
+        def sender(command, **kwargs):
+            working = Path(command[command.index("--key-file") + 1])
+            self.assertEqual(working.read_bytes(), b"prior synced state")
+            working.write_bytes(b"untrusted state")
+            return subprocess.CompletedProcess(command, 0, "mode: send\n", "")
+        with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+            confirmed_ironwood_atoms(Path("/bin/wallet-send"), self.wallet_file,
+                                      "https://wallet.catecash.com:443", "A",
+                                      run_command=sender, wallet_state=state)
+        self.assertEqual(state.read_bytes(), b"prior synced state")
 
     def test_success_retains_receipt_and_prevents_repeat(self):
         working_paths = []
