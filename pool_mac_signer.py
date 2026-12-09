@@ -36,7 +36,8 @@ class RemoteLedger:
         self.snapshot = None
 
     def call(self, op, **fields):
-        command = ["/usr/bin/ssh", "-i", str(self.identity), "-o", "BatchMode=yes",
+        command = ["/usr/bin/ssh", "-i", str(self.identity), "-o", "IdentitiesOnly=yes",
+                   "-o", "BatchMode=yes",
                    "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
                    self.host, "podman exec -i catecash-pool python3 /app/pool_bridge.py"]
         result = subprocess.run(command, input=json.dumps({"op": op, **fields}),
