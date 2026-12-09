@@ -30,32 +30,53 @@ def cate_amount(atoms):
     return f"{whole}.{fraction:08d}"
 
 
+def promote_wallet_state(source, destination):
+    """Keep the synced wallet on the signer host without mutating its recovery file."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".pool-wallet-",
+                                         delete=False) as output:
+            temporary = Path(output.name)
+            os.chmod(temporary, 0o600)
+            with source.open("rb") as wallet:
+                shutil.copyfileobj(wallet, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def confirmed_ironwood_atoms(wallet_send, wallet_file, indexer, address,
-                             run_command=subprocess.run):
+                             run_command=subprocess.run, wallet_state=None, timeout=300):
     # Preview a payment against a disposable wallet copy. The live recovery
     # wallet remains read-only, and no transaction is constructed or broadcast.
     with tempfile.TemporaryDirectory(prefix="catecash-balance-", dir="/tmp") as temporary:
         working_wallet = Path(temporary) / "wallet.dat"
-        shutil.copyfile(wallet_file, working_wallet)
+        source = wallet_state if wallet_state is not None and wallet_state.is_file() else wallet_file
+        shutil.copyfile(source, working_wallet)
         os.chmod(working_wallet, 0o600)
         result = run_command([str(wallet_send), "--network", "mainnet", "--key-file",
                               str(working_wallet), "--to", address, "--amount", "1.00000000",
-                              "--indexer", indexer], capture_output=True, text=True, timeout=300)
-    if result.returncode:
-        raise RuntimeError("payment wallet balance preflight failed")
-    values = dict(line.split(": ", 1) for line in result.stdout.splitlines() if ": " in line)
-    if (values.get("network") != "catecash-mainnet" or values.get("recipient") != address
-            or values.get("mode") != "preview"):
-        raise RuntimeError("payment wallet balance preflight identity mismatch")
-    matches = [match.group(1) for line in result.stdout.splitlines()
-               if (match := IRONWOOD_BALANCE.fullmatch(line))]
-    if len(matches) != 1:
-        raise RuntimeError("payment wallet did not return one confirmed Ironwood balance")
-    return int(matches[0])
+                              "--indexer", indexer], capture_output=True, text=True, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError("payment wallet balance preflight failed")
+        values = dict(line.split(": ", 1) for line in result.stdout.splitlines() if ": " in line)
+        if (values.get("network") != "catecash-mainnet" or values.get("recipient") != address
+                or values.get("mode") != "preview"):
+            raise RuntimeError("payment wallet balance preflight identity mismatch")
+        matches = [match.group(1) for line in result.stdout.splitlines()
+                   if (match := IRONWOOD_BALANCE.fullmatch(line))]
+        if len(matches) != 1:
+            raise RuntimeError("payment wallet did not return one confirmed Ironwood balance")
+        if wallet_state is not None:
+            promote_wallet_state(working_wallet, wallet_state)
+        return int(matches[0])
 
 
 def send_one(ledger, wallet_send, wallet_file, indexer, minimum_atoms, maximum_atoms,
-             send=False, run_command=subprocess.run):
+             send=False, run_command=subprocess.run, wallet_state=None, wallet_timeout=300):
     blocked = ledger.unsettled_payout_addresses()
     addresses = [address for address in ledger.eligible_addresses(minimum_atoms, funded_only=True)
                  if address not in blocked]
@@ -68,7 +89,8 @@ def send_one(ledger, wallet_send, wallet_file, indexer, minimum_atoms, maximum_a
     if not send:
         return {"address": address, "amount_atoms": amount, "mode": "preview"}
     confirmed_balance = confirmed_ironwood_atoms(wallet_send, wallet_file, indexer, address,
-                                                 run_command)
+                                                 run_command, wallet_state=wallet_state,
+                                                 timeout=wallet_timeout)
     pending = ledger.unsettled_payout_atoms()
     pending_count = len(ledger.payouts_to_reconcile())
     # A pending payment may already have spent wallet notes even if its ledger
@@ -83,29 +105,30 @@ def send_one(ledger, wallet_send, wallet_file, indexer, minimum_atoms, maximum_a
         return None
     # A failed or uncertain subprocess leaves the reservation in place. Never
     # retry automatically: inspect the wallet and chain before reconciling it.
-    # The mounted recovery wallet stays read-only. The sender may flush its
-    # synchronized state, so it works on a private copy in the container's
-    # tmpfs. The next payment starts from the recovery file and rescans chain
-    # history after the previous payment has confirmed.
+    # The recovery wallet stays read-only. The server signer discards its
+    # temporary copy. The Mac signer promotes a successfully synced copy to
+    # restricted local state so the next payment need not rescan from birth.
     with tempfile.TemporaryDirectory(prefix="catecash-payout-", dir="/tmp") as temporary:
         working_wallet = Path(temporary) / "wallet.dat"
-        shutil.copyfile(wallet_file, working_wallet)
+        shutil.copyfile(wallet_state if wallet_state is not None else wallet_file, working_wallet)
         os.chmod(working_wallet, 0o600)
         command = [str(wallet_send), "--network", "mainnet", "--key-file", str(working_wallet),
                    "--to", address, "--amount", cate_amount(payout["amount_atoms"]), "--indexer", indexer]
         try:
-            result = run_command(command + ["--send"], capture_output=True, text=True, timeout=300)
+            result = run_command(command + ["--send"], capture_output=True, text=True, timeout=wallet_timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PayoutUncertain(f"payout {payout['id']} needs reconciliation") from error
-    if result.returncode:
-        raise PayoutUncertain(f"payout {payout['id']} needs reconciliation: wallet sender exited {result.returncode}")
-    txids = [match.group(1).lower() for line in result.stdout.splitlines()
-             if (match := TXID.fullmatch(line))]
-    if len(txids) != 1 or "shield txid:" in result.stdout:
-        raise PayoutUncertain(f"payout {payout['id']} needs reconciliation: sender returned no single payment receipt")
-    ledger.mark_payout_signed(payout["id"], txids[0])
-    ledger.mark_payout_submitted(payout["id"])
-    return {**payout, "txid": txids[0], "mode": "submitted"}
+        if result.returncode:
+            raise PayoutUncertain(f"payout {payout['id']} needs reconciliation: wallet sender exited {result.returncode}")
+        txids = [match.group(1).lower() for line in result.stdout.splitlines()
+                 if (match := TXID.fullmatch(line))]
+        if len(txids) != 1 or "shield txid:" in result.stdout:
+            raise PayoutUncertain(f"payout {payout['id']} needs reconciliation: sender returned no single payment receipt")
+        if wallet_state is not None:
+            promote_wallet_state(working_wallet, wallet_state)
+        ledger.mark_payout_signed(payout["id"], txids[0])
+        ledger.mark_payout_submitted(payout["id"])
+        return {**payout, "txid": txids[0], "mode": "submitted"}
 
 
 def main():
